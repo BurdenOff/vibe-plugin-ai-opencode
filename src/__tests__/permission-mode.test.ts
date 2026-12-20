@@ -51,6 +51,7 @@ describe("BOFF-25846: OpenCode permissionMode enforcement", () => {
     expect(provider.getCapabilities?.().supportedPermissionModes).toEqual(
       Array.from(SUPPORTED_PERMISSION_MODES),
     );
+    expect(provider.getCapabilities?.().mcpSupport).toBe(false);
   });
 
   it("enforces read-only permissions in plan mode via env and message payload", () => {

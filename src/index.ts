@@ -1116,7 +1116,7 @@ class OpenCodeProvider implements AIAgentProvider {
       vision: false,
       fileAttachments: true,
       toolUse: true,
-      mcpSupport: true,
+      mcpSupport: false,
       voiceMode: false,
       cancelSupport: true,
       modelListing: true,
