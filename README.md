@@ -25,14 +25,15 @@ npm install @vibecontrols/vibe-plugin-ai-opencode
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm
 package named `opencode` is something else). `vibe ai install opencode`, or
 Plugins > OpenCode > Prerequisites in the web app, installs it with
-`bun add -g --trust opencode-ai`, falling back to npm (into `~/.npm-global`
+`bun add -g --trust opencode-ai@1`, falling back to npm (into `~/.npm-global`
 when the global npm folder is not writable). The CLI is found on PATH or in
 `~/.bun/bin` without restarting the agent.
 
 - OpenCode 1.x and 2.x configs differ: the provider sends the v1 `permission`
   rules to 1.x (which refuses the v2 `permissions` array) and both to 2.x.
   The OpenCode 2 server asks for a password, which this provider does not
-  send yet, so use the 1.x CLI from npm for now.
+  send yet, so installs are pinned to `opencode-ai@1`. An installed 2.x CLI
+  is shown as not ready, and the prereq install replaces it with 1.x.
 - Without a model chosen in the session, OpenCode uses its own default (its
   free models work without an account).
 - A failed model call (for example an expired key) is reported as an error

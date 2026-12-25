@@ -53,31 +53,32 @@ describe("OpenCode config per CLI major version (BOFF-33913)", () => {
     expect(cfg.agent.plan.permission.edit).toBe("deny");
   });
 
-  it("reads and caches the CLI major version", () => {
-    expect(opencodeCliMajor(host("1.19.6", "/usr/bin/opencode"), 1)).toBe(1);
-    // Cached for the same binary within five minutes.
-    expect(opencodeCliMajor(host("2.3.2", "/usr/bin/opencode"), 2)).toBe(1);
-    expect(opencodeCliMajor(host("2.3.2", "/usr/bin/opencode"), 400_000)).toBe(
-      2,
-    );
-    expect(opencodeCliMajor(host(null))).toBeNull();
-    expect(
-      opencodeCliMajor(host("garbage", "/usr/bin/opencode"), 900_000),
-    ).toBeNull();
+  it("reads the CLI major version", async () => {
+    expect(await opencodeCliMajor(host("1.19.6"))).toBe(1);
+    expect(await opencodeCliMajor(host("opencode v2.3.2"))).toBe(2);
+    expect(await opencodeCliMajor(host(null))).toBeNull();
+    expect(await opencodeCliMajor(host("garbage"))).toBeNull();
   });
 });
 
 describe("OpenCode readiness, default model and installer", () => {
-  it("reports installed CLIs as ready and missing ones with the next step", () => {
-    expect(opencodeReadiness(host("1.19.6"))).toMatchObject({
+  it("reports installed CLIs as ready and missing ones with the next step", async () => {
+    expect(await opencodeReadiness(host("1.19.6"))).toMatchObject({
       installed: true,
       ready: true,
       version: "1.19.6",
     });
-    const missing = opencodeReadiness(host(null));
+    const missing = await opencodeReadiness(host(null));
     expect(missing.ready).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install opencode");
-    expect(missing.nextStep).toContain("opencode-ai");
+    expect(missing.nextStep).toContain("opencode-ai@1");
+  });
+
+  it("shows an OpenCode 2 install as not ready, with the 1.x install step", async () => {
+    const v2 = await opencodeReadiness(host("2.0.1"));
+    expect(v2).toMatchObject({ installed: true, ready: false });
+    expect(v2.message).toContain("1.x only");
+    expect(v2.nextStep).toContain("opencode-ai@1");
   });
 
   it("reports the model OpenCode used when none was chosen", () => {
@@ -139,7 +140,7 @@ describe("OpenCode readiness, default model and installer", () => {
       )
     ).json()) as { errors: Array<{ message: string }> };
     expect(fb.errors[0]?.message).toContain("Neither bun nor npm");
-    expect(fb.errors[0]?.message).toContain("opencode.ai/install");
+    expect(fb.errors[0]?.message).toContain("opencode-ai@1");
   });
 });
 

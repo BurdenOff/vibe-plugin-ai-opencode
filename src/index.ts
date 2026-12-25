@@ -19,6 +19,7 @@ import {
   parseVersion,
   prereqInstallResult,
   resolveCli,
+  type InstallOutcome,
   type VendorCliEnv,
 } from "./vendor-cli.js";
 import type {
@@ -275,6 +276,13 @@ const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 /** The npm package of the OpenCode CLI (`opencode` on npm is another package). */
 const CLI_NPM_PACKAGE = "opencode-ai";
+/**
+ * The OpenCode major this provider supports. OpenCode 2 protects its server
+ * with a password the provider does not send yet, so installs are pinned to
+ * 1.x instead of whatever `latest` is.
+ */
+export const SUPPORTED_OPENCODE_MAJOR = 1;
+const CLI_NPM_SPEC = `${CLI_NPM_PACKAGE}@${SUPPORTED_OPENCODE_MAJOR}`;
 
 const OPENCODE_FALLBACK_MODELS = [
   "anthropic/claude-sonnet-4-20250514",
@@ -338,26 +346,18 @@ export function reportedModel(
 }
 
 /**
- * Major version of the installed OpenCode CLI, cached per binary for five
- * minutes (it is read for every managed-server config check).
+ * Major version of the installed OpenCode CLI. `cliVersion` caches the
+ * answer per binary, so this is cheap on every managed-server config check.
  */
-const cliMajorCache = new Map<string, { at: number; major: number | null }>();
-export function opencodeCliMajor(
+export async function opencodeCliMajor(
   host: VendorCliEnv = hostEnv(),
-  now: number = Date.now(),
-): number | null {
-  const bin = resolveCli(CLI_COMMAND, host);
-  if (!bin) return null;
-  const cached = cliMajorCache.get(bin);
-  if (cached && now - cached.at < 300_000) return cached.major;
+): Promise<number | null> {
   // The first run on a fresh machine can take several seconds (OpenCode
-  // migrates its data dir), so allow 30 s. An unknown version is not cached.
+  // migrates its data dir), so allow 30 s.
   const parsed = parseVersion(
-    cliVersion(CLI_COMMAND, host, ["--version"], 30_000),
+    await cliVersion(CLI_COMMAND, host, ["--version"], 30_000),
   );
-  const major = parsed ? parsed[0] : null;
-  if (major !== null) cliMajorCache.set(bin, { at: now, major });
-  return major;
+  return parsed ? parsed[0] : null;
 }
 
 /**
@@ -1109,7 +1109,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const env: Record<string, string> = {
       XDG_DATA_HOME: this.opencodeDataHome(),
       CI: "true",
-      ...buildPermissionEnv(permissionMode, opencodeCliMajor()),
+      ...buildPermissionEnv(permissionMode, await opencodeCliMajor()),
     };
     for (const passthrough of [
       "HOME",
@@ -1663,31 +1663,49 @@ class OpenCodeProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  return cliVersion(CLI_COMMAND);
+/**
+ * Version of the installed CLI when it is a supported (1.x) release, so a
+ * 2.x install counts as missing and the prereq install replaces it.
+ */
+async function getSupportedCliVersion(): Promise<string | null> {
+  const version = await cliVersion(CLI_COMMAND);
+  const parsed = parseVersion(version);
+  return parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR ? null : version;
 }
 
-const INSTALL_HINT = `bun add -g --trust ${CLI_NPM_PACKAGE}   (or: npm install -g ${CLI_NPM_PACKAGE}, or: curl -fsSL https://opencode.ai/install | bash)`;
+const INSTALL_HINT = `bun add -g --trust ${CLI_NPM_SPEC}   (or: npm install -g ${CLI_NPM_SPEC})`;
 
 /**
  * Install/readiness state for the provider picker and `vibe ai list`.
  * OpenCode answers on its free default models without any account, so an
  * installed CLI is ready. Does not start the managed server.
  */
-export function opencodeReadiness(host: VendorCliEnv = hostEnv()): {
+export async function opencodeReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
-  const version = cliVersion(CLI_COMMAND, host);
+}> {
+  const version = await cliVersion(CLI_COMMAND, host);
   if (!version) {
     return {
       installed: false,
       ready: false,
       message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
       nextStep: `Run \`vibe ai install opencode\` (or Plugins > OpenCode > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const parsed = parseVersion(version);
+  if (parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY_NAME} ${version} is installed, but this provider supports OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x only (OpenCode 2 asks for a server password it does not send yet).`,
+      nextStep: `Install OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x: ${INSTALL_HINT}. Then press Check again.`,
     };
   }
   return {
@@ -1699,13 +1717,15 @@ export function opencodeReadiness(host: VendorCliEnv = hostEnv()): {
 }
 
 export function createPrereqsRoutes(
-  install: () => ReturnType<typeof installNpmCli> = () =>
-    installNpmCli(CLI_NPM_PACKAGE, { trust: [CLI_NPM_PACKAGE] }),
-  version: () => string | null = getCliVersion,
+  install: () => InstallOutcome | Promise<InstallOutcome> = () =>
+    // The trust list names the package; the spec carries the pinned major.
+    installNpmCli(CLI_NPM_SPEC, { trust: [CLI_NPM_PACKAGE] }),
+  version: () =>
+    string | null | Promise<string | null> = getSupportedCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -1715,16 +1735,16 @@ export function createPrereqsRoutes(
                 name: CLI_COMMAND,
                 kind: "npm" as const,
                 requiresSudo: false,
-                description: `${DISPLAY_NAME} CLI (npm package ${CLI_NPM_PACKAGE})`,
+                description: `${DISPLAY_NAME} CLI (npm package ${CLI_NPM_SPEC})`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (version())
+    .post("/install", async () => {
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
-      const outcome = install();
-      if (outcome.ok && !version()) {
+      const outcome = await install();
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the opencode command is still not found.`,
