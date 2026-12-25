@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
 import {
+  cliFailureMessage,
   cliVersion,
   defaultRunner,
   extraBinDirs,
@@ -10,6 +11,8 @@ import {
   parseVersion,
   prereqInstallResult,
   resolveCli,
+  runCliPrompt,
+  stripAnsi,
   type RunResult,
   type VendorCliEnv,
 } from "../vendor-cli.js";
@@ -220,5 +223,70 @@ describe("host defaults", () => {
     const missing = defaultRunner(["definitely-not-a-binary-33913"]);
     expect(missing.exitCode).toBeNull();
     expect(missing.stderr.length).toBeGreaterThan(0);
+  });
+});
+
+describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
+  it("captures output and exit code with stdin closed", async () => {
+    const res = await runCliPrompt([
+      "bun",
+      "-e",
+      "process.stdout.write('hi'); process.stderr.write('warn'); process.exit(3)",
+    ]);
+    expect(res).toEqual({
+      exitCode: 3,
+      stdout: "hi",
+      stderr: "warn",
+      timedOut: false,
+    });
+    const eof = await runCliPrompt([
+      "bun",
+      "-e",
+      "for await (const c of process.stdin) {} console.log('eof')",
+    ]);
+    expect(eof.stdout.trim()).toBe("eof");
+  });
+
+  it("stops a run that hangs", async () => {
+    const res = await runCliPrompt(
+      ["bun", "-e", "setTimeout(() => {}, 60000)"],
+      { timeoutMs: 200 },
+    );
+    expect(res.timedOut).toBe(true);
+    expect(cliFailureMessage("Tool", res, [], 200)).toContain(
+      "did not finish within 0 s",
+    );
+  });
+
+  it("names the cause and the next step", () => {
+    const msg = cliFailureMessage(
+      "Goose",
+      {
+        exitCode: 1,
+        stdout: "",
+        stderr:
+          "\u001b[31mError:\u001b[0m No provider configured. Run 'goose configure' first",
+        timedOut: false,
+      },
+      [
+        {
+          match: /No provider configured/i,
+          nextStep: "Run `goose configure`.",
+        },
+      ],
+    );
+    expect(msg).toContain("Goose exited with code 1.");
+    expect(msg).toContain("Error: No provider configured");
+    expect(msg).not.toContain("\u001b[");
+    expect(msg).toContain("Next step: Run `goose configure`.");
+    expect(
+      cliFailureMessage("X", {
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+      }),
+    ).toBe("X exited with code unknown.");
+    expect(stripAnsi("\u001b[1mA\u001b[0m")).toBe("A");
   });
 });

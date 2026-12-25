@@ -254,3 +254,87 @@ export function prereqInstallResult(
     ],
   };
 }
+
+export interface CliPromptResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+/**
+ * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
+ * question (sign-in, "open the browser?") gets end-of-input instead of
+ * waiting until the timeout; a run that still hangs is stopped and reported.
+ */
+export async function runCliPrompt(
+  cmd: string[],
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
+  } = {},
+): Promise<CliPromptResult> {
+  const timeoutMs = opts.timeoutMs ?? 300_000;
+  let timedOut = false;
+  const proc = Bun.spawn(cmd, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+  });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill();
+  }, timeoutMs);
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, stdout, stderr, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface CliErrorHint {
+  /** Matched against the CLI's output. */
+  match: RegExp;
+  /** What the user should do. */
+  nextStep: string;
+}
+
+/** Strip colour codes so error text reads cleanly in the app. */
+const ANSI_PATTERN = new RegExp(
+  `${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`,
+  "g",
+);
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_PATTERN, "");
+}
+
+/**
+ * The error for a failed CLI run: the CLI's own last lines plus the next
+ * step when the output matches a known cause (not signed in, no provider
+ * configured, ...). Sign-in failures used to come back as model output with
+ * exit code 1; now they are errors (BOFF-33913).
+ */
+export function cliFailureMessage(
+  display: string,
+  result: CliPromptResult,
+  hints: CliErrorHint[] = [],
+  timeoutMs = 300_000,
+): string {
+  const output = stripAnsi(`${result.stderr}\n${result.stdout}`).trim();
+  const tail = output.split("\n").filter(Boolean).slice(-6).join("\n");
+  const hint = hints.find((h) => h.match.test(output));
+  const head = result.timedOut
+    ? `${display} did not finish within ${Math.round(timeoutMs / 1000)} s and was stopped.`
+    : `${display} exited with code ${result.exitCode ?? "unknown"}.`;
+  return [head, tail, hint ? `Next step: ${hint.nextStep}` : ""]
+    .filter(Boolean)
+    .join("\n");
+}
