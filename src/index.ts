@@ -12,6 +12,15 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
+import {
+  cliVersion,
+  hostEnv,
+  installNpmCli,
+  parseVersion,
+  prereqInstallResult,
+  resolveCli,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -244,22 +253,28 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY_NAME = "OpenCode";
-const DEFAULT_MODEL = "anthropic/claude-sonnet-4-20250514";
+/**
+ * No model chosen: let OpenCode use its own configured default (which works
+ * without any account on its free models) instead of forcing a model that
+ * needs an Anthropic key (BOFF-33913). Reported as this label in stats.
+ */
+const DEFAULT_MODEL = "";
+const DEFAULT_MODEL_LABEL = "opencode-default";
 const DEFAULT_PORT = 3100;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
-const CLI_INSTALL_COMMAND = ["npm", "install", "-g", "opencode"];
+/** The npm package of the OpenCode CLI (`opencode` on npm is another package). */
+const CLI_NPM_PACKAGE = "opencode-ai";
 
 const OPENCODE_FALLBACK_MODELS = [
   "anthropic/claude-sonnet-4-20250514",
@@ -281,6 +296,12 @@ interface OpenCodeMessageResponse {
   info?: {
     modelID?: string;
     tokens?: { input?: number; output?: number };
+    /** Set when the model call failed (expired key, no provider, ...). */
+    error?: {
+      name?: string;
+      message?: string;
+      data?: { message?: string };
+    };
   };
   parts?: Array<{ type?: string; text?: string }>;
 }
@@ -301,6 +322,56 @@ function splitOpenCodeModel(model: string): {
     providerID: model.slice(0, slash),
     modelID: model.slice(slash + 1),
   };
+}
+
+/**
+ * The model to report for a reply: the one asked for, else the one OpenCode
+ * says it used, else a label for "OpenCode's default".
+ */
+export function reportedModel(
+  requested: string,
+  metadata: Record<string, unknown> | undefined,
+): string {
+  if (requested) return requested;
+  const used = metadata?.["model"];
+  return typeof used === "string" && used ? used : DEFAULT_MODEL_LABEL;
+}
+
+/**
+ * Major version of the installed OpenCode CLI, cached per binary for five
+ * minutes (it is read for every managed-server config check).
+ */
+const cliMajorCache = new Map<string, { at: number; major: number | null }>();
+export function opencodeCliMajor(
+  host: VendorCliEnv = hostEnv(),
+  now: number = Date.now(),
+): number | null {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) return null;
+  const cached = cliMajorCache.get(bin);
+  if (cached && now - cached.at < 300_000) return cached.major;
+  // The first run on a fresh machine can take several seconds (OpenCode
+  // migrates its data dir), so allow 30 s. An unknown version is not cached.
+  const parsed = parseVersion(
+    cliVersion(CLI_COMMAND, host, ["--version"], 30_000),
+  );
+  const major = parsed ? parsed[0] : null;
+  if (major !== null) cliMajorCache.set(bin, { at: now, major });
+  return major;
+}
+
+/**
+ * The error OpenCode attached to an assistant message, as a sentence the
+ * user can act on, or null. OpenCode answers HTTP 200 with an empty reply
+ * and `info.error` when the model call fails; that used to reach the user as
+ * an empty answer (BOFF-33913).
+ */
+export function messageError(data: OpenCodeMessageResponse): string | null {
+  const err = data.info?.error;
+  if (!err) return null;
+  const detail =
+    err.data?.message ?? err.message ?? err.name ?? "unknown error";
+  return `OpenCode could not answer: ${detail}. Check the model and its sign-in with \`opencode auth login\`, or pick another model.`;
 }
 
 /** Concatenate the text parts of an OpenCode assistant message. */
@@ -357,8 +428,17 @@ export function normalizePermissionMode(
  */
 export function buildPermissionEnv(
   mode: PermissionMode | undefined,
+  cliMajor: number | null = null,
 ): Record<string, string> {
   const effective = normalizePermissionMode(mode);
+  // OpenCode 1.x refuses the whole config when it contains the v2
+  // `permissions` array ("V2 permissions are not supported by OpenCode V1"),
+  // so the v2 rules are only sent to 2.x or an unknown version.
+  const v2 = cliMajor === null || cliMajor >= 2;
+  const withV2 = <T extends Record<string, unknown>>(
+    v1: T,
+    v2Perms: unknown[],
+  ): Record<string, unknown> => (v2 ? { ...v1, permissions: v2Perms } : v1);
 
   if (effective === "plan") {
     const v1Perm = {
@@ -376,13 +456,9 @@ export function buildPermissionEnv(
     return {
       OPENCODE_PERMISSION: JSON.stringify(v1Perm),
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
-        permission: v1Perm,
-        permissions: v2Perms,
+        ...withV2({ permission: v1Perm }, v2Perms),
         agent: {
-          plan: {
-            permission: v1Perm,
-            permissions: v2Perms,
-          },
+          plan: withV2({ permission: v1Perm }, v2Perms),
         },
       }),
     };
@@ -399,10 +475,9 @@ export function buildPermissionEnv(
     const v2Perms = [{ action: "*", resource: "*", effect: "allow" }];
     return {
       OPENCODE_PERMISSION: JSON.stringify(v1Perm),
-      OPENCODE_CONFIG_CONTENT: JSON.stringify({
-        permission: v1Perm,
-        permissions: v2Perms,
-      }),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(
+        withV2({ permission: v1Perm }, v2Perms),
+      ),
     };
   }
 
@@ -421,10 +496,9 @@ export function buildPermissionEnv(
   ];
   return {
     OPENCODE_PERMISSION: JSON.stringify(v1Perm),
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({
-      permission: v1Perm,
-      permissions: v2Perms,
-    }),
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(
+      withV2({ permission: v1Perm }, v2Perms),
+    ),
   };
 }
 
@@ -532,7 +606,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         parts: [{ type: "text", text: prompt }],
-        model: splitOpenCodeModel(model),
+        ...(model ? { model: splitOpenCodeModel(model) } : {}),
         ...permPayload,
       }),
     });
@@ -544,6 +618,8 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
 
     const data = (await res.json()) as OpenCodeMessageResponse;
     const content = extractMessageText(data);
+    const failure = messageError(data);
+    if (failure && !content) throw new Error(failure);
     const inputTokens =
       data.info?.tokens?.input ?? Math.ceil(prompt.length / 4);
     const outputTokens =
@@ -865,7 +941,7 @@ export class OpenCodeServerManager {
 
     const baseUrl = `http://localhost:${port}`;
     log("info", `Starting managed opencode server on ${baseUrl}`);
-    const proc = this.spawnFn([CLI_BIN, "serve", "--port", String(port)], {
+    const proc = this.spawnFn([cliBin(), "serve", "--port", String(port)], {
       env,
       stdin: "ignore",
       stdout: "ignore",
@@ -1033,7 +1109,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const env: Record<string, string> = {
       XDG_DATA_HOME: this.opencodeDataHome(),
       CI: "true",
-      ...buildPermissionEnv(permissionMode),
+      ...buildPermissionEnv(permissionMode, opencodeCliMajor()),
     };
     for (const passthrough of [
       "HOME",
@@ -1253,13 +1329,19 @@ class OpenCodeProvider implements AIAgentProvider {
         session.remoteSessionId = result.remoteSessionId;
       }
 
-      this.updateStats(session, result.inputTokens, result.outputTokens, model);
+      const usedModel = reportedModel(model, result.metadata);
+      this.updateStats(
+        session,
+        result.inputTokens,
+        result.outputTokens,
+        usedModel,
+      );
       session.status = "active";
       session.updatedAt = new Date().toISOString();
 
       return {
         content: result.content,
-        model,
+        model: usedModel,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         durationMs,
@@ -1307,14 +1389,20 @@ class OpenCodeProvider implements AIAgentProvider {
         session.remoteSessionId = result.remoteSessionId;
       }
 
-      this.updateStats(session, result.inputTokens, result.outputTokens, model);
+      const usedModel = reportedModel(model, result.metadata);
+      this.updateStats(
+        session,
+        result.inputTokens,
+        result.outputTokens,
+        usedModel,
+      );
       session.status = "active";
       session.abortController = null;
       session.updatedAt = new Date().toISOString();
 
       return {
         content: result.content,
-        model,
+        model: usedModel,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         durationMs,
@@ -1408,6 +1496,10 @@ class OpenCodeProvider implements AIAgentProvider {
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     const adapter = this.getAdapter();
     return adapter.healthCheck();
+  }
+
+  async getReadiness() {
+    return opencodeReadiness();
   }
 
   // ── `vibe ai run` / `vibe ai sdk` integration ────────────────────────
@@ -1572,73 +1664,77 @@ class OpenCodeProvider implements AIAgentProvider {
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+  return cliVersion(CLI_COMMAND);
 }
 
-function createPrereqsRoutes() {
+const INSTALL_HINT = `bun add -g --trust ${CLI_NPM_PACKAGE}   (or: npm install -g ${CLI_NPM_PACKAGE}, or: curl -fsSL https://opencode.ai/install | bash)`;
+
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`.
+ * OpenCode answers on its free default models without any account, so an
+ * installed CLI is ready. Does not start the managed server.
+ */
+export function opencodeReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+} {
+  const version = cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install opencode\` (or Plugins > OpenCode > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY_NAME} ${version}`,
+  };
+}
+
+export function createPrereqsRoutes(
+  install: () => ReturnType<typeof installNpmCli> = () =>
+    installNpmCli(CLI_NPM_PACKAGE, { trust: [CLI_NPM_PACKAGE] }),
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: "npm" as const,
                 requiresSudo: false,
-                description: `${DISPLAY_NAME} CLI for CLI mode`,
+                description: `${DISPLAY_NAME} CLI (npm package ${CLI_NPM_PACKAGE})`,
               },
             ],
       };
     })
     .post("/install", () => {
-      if (getCliVersion()) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the opencode command is still not found.`,
+          manual: `add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with \`vibe restart\``,
+        });
       }
-
-      const proc = Bun.spawnSync(CLI_INSTALL_COMMAND, {
-        timeout: 120_000,
-        stdout: "pipe",
-        stderr: "pipe",
+      return prereqInstallResult(CLI_COMMAND, {
+        ...outcome,
+        manual: INSTALL_HINT,
       });
-      if (proc.exitCode === 0) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      }
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: CLI_COMMAND,
-            message:
-              proc.stderr.toString().trim() ||
-              `Run manually: ${CLI_INSTALL_COMMAND.join(" ")}`,
-          },
-        ],
-      };
     });
 }
 

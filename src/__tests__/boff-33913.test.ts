@@ -1,0 +1,160 @@
+import { describe, expect, it } from "bun:test";
+import {
+  buildPermissionEnv,
+  createPrereqsRoutes,
+  opencodeCliMajor,
+  opencodeReadiness,
+  reportedModel,
+} from "../index.js";
+import type { VendorCliEnv } from "../vendor-cli.js";
+
+function host(version: string | null, bin = "/usr/bin/opencode"): VendorCliEnv {
+  return {
+    platform: "linux",
+    env: { PATH: "/usr/bin" },
+    home: "/home/u",
+    execPath: "/usr/bin/bun",
+    exists: (p) => version !== null && p === bin,
+    run: () => ({ exitCode: 0, stdout: `${version ?? ""}\n`, stderr: "" }),
+  };
+}
+
+describe("OpenCode config per CLI major version (BOFF-33913)", () => {
+  for (const mode of ["plan", "acceptEdits", "fullAuto"] as const) {
+    it(`omits v2 permissions for OpenCode 1.x (${mode})`, () => {
+      const env = buildPermissionEnv(mode, 1);
+      const cfg = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as Record<
+        string,
+        unknown
+      >;
+      expect(JSON.stringify(cfg)).not.toContain('"permissions"');
+      expect(cfg.permission).toBeDefined();
+    });
+
+    it(`keeps both schemas for 2.x and unknown versions (${mode})`, () => {
+      for (const major of [2, null]) {
+        const cfg = JSON.parse(
+          buildPermissionEnv(mode, major).OPENCODE_CONFIG_CONTENT ?? "{}",
+        ) as Record<string, unknown>;
+        expect(cfg.permissions).toBeDefined();
+        expect(cfg.permission).toBeDefined();
+      }
+    });
+  }
+
+  it("plan mode still denies edits and shell on 1.x, including the plan agent", () => {
+    const cfg = JSON.parse(
+      buildPermissionEnv("plan", 1).OPENCODE_CONFIG_CONTENT ?? "{}",
+    ) as {
+      permission: Record<string, string>;
+      agent: { plan: { permission: Record<string, string> } };
+    };
+    expect(cfg.permission.bash).toBe("deny");
+    expect(cfg.agent.plan.permission.edit).toBe("deny");
+  });
+
+  it("reads and caches the CLI major version", () => {
+    expect(opencodeCliMajor(host("1.19.6", "/usr/bin/opencode"), 1)).toBe(1);
+    // Cached for the same binary within five minutes.
+    expect(opencodeCliMajor(host("2.3.2", "/usr/bin/opencode"), 2)).toBe(1);
+    expect(opencodeCliMajor(host("2.3.2", "/usr/bin/opencode"), 400_000)).toBe(
+      2,
+    );
+    expect(opencodeCliMajor(host(null))).toBeNull();
+    expect(
+      opencodeCliMajor(host("garbage", "/usr/bin/opencode"), 900_000),
+    ).toBeNull();
+  });
+});
+
+describe("OpenCode readiness, default model and installer", () => {
+  it("reports installed CLIs as ready and missing ones with the next step", () => {
+    expect(opencodeReadiness(host("1.19.6"))).toMatchObject({
+      installed: true,
+      ready: true,
+      version: "1.19.6",
+    });
+    const missing = opencodeReadiness(host(null));
+    expect(missing.ready).toBe(false);
+    expect(missing.nextStep).toContain("vibe ai install opencode");
+    expect(missing.nextStep).toContain("opencode-ai");
+  });
+
+  it("reports the model OpenCode used when none was chosen", () => {
+    expect(reportedModel("openai/gpt-5.5", { model: "x" })).toBe(
+      "openai/gpt-5.5",
+    );
+    expect(reportedModel("", { model: "opencode/big-pickle" })).toBe(
+      "opencode/big-pickle",
+    );
+    expect(reportedModel("", undefined)).toBe("opencode-default");
+  });
+
+  it("installs opencode-ai and explains failures", async () => {
+    let installed = false;
+    const ok = createPrereqsRoutes(
+      () => {
+        installed = true;
+        return { ok: true, message: "bun add -g opencode-ai", manual: "" };
+      },
+      () => (installed ? "1.19.6" : null),
+    );
+    const status = await ok.handle(
+      new Request("http://localhost/prereqs/status"),
+    );
+    expect(((await status.json()) as { satisfied: boolean }).satisfied).toBe(
+      false,
+    );
+    const res = await ok.handle(
+      new Request("http://localhost/prereqs/install", { method: "POST" }),
+    );
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      installed: ["opencode"],
+    });
+    const again = await ok.handle(
+      new Request("http://localhost/prereqs/install", { method: "POST" }),
+    );
+    expect(await again.json()).toMatchObject({ ok: true });
+
+    const notOnPath = createPrereqsRoutes(
+      () => ({ ok: true, message: "npm install -g opencode-ai", manual: "" }),
+      () => null,
+    );
+    const body = (await (
+      await notOnPath.handle(
+        new Request("http://localhost/prereqs/install", { method: "POST" }),
+      )
+    ).json()) as { ok: boolean; errors: Array<{ message: string }> };
+    expect(body.ok).toBe(false);
+    expect(body.errors[0]?.message).toContain("still not found");
+
+    const failing = createPrereqsRoutes(
+      () => ({ ok: false, message: "Neither bun nor npm", manual: "" }),
+      () => null,
+    );
+    const fb = (await (
+      await failing.handle(
+        new Request("http://localhost/prereqs/install", { method: "POST" }),
+      )
+    ).json()) as { errors: Array<{ message: string }> };
+    expect(fb.errors[0]?.message).toContain("Neither bun nor npm");
+    expect(fb.errors[0]?.message).toContain("opencode.ai/install");
+  });
+});
+
+describe("OpenCode message errors", () => {
+  it("turns info.error into an actionable message", async () => {
+    const { messageError } = await import("../index.js");
+    expect(messageError({ parts: [] })).toBeNull();
+    expect(
+      messageError({
+        info: { error: { name: "APIError", data: { message: "key expired" } } },
+      }),
+    ).toContain("key expired");
+    expect(
+      messageError({ info: { error: { name: "ProviderAuthError" } } }),
+    ).toContain("ProviderAuthError");
+    expect(messageError({ info: { error: {} } })).toContain("unknown error");
+  });
+});

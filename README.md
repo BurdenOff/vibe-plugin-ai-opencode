@@ -20,6 +20,24 @@ npm install @vibecontrols/vibe-plugin-ai-opencode
 
 ## How it works
 
+## The OpenCode CLI
+
+The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm
+package named `opencode` is something else). `vibe ai install opencode`, or
+Plugins > OpenCode > Prerequisites in the web app, installs it with
+`bun add -g --trust opencode-ai`, falling back to npm (into `~/.npm-global`
+when the global npm folder is not writable). The CLI is found on PATH or in
+`~/.bun/bin` without restarting the agent.
+
+- OpenCode 1.x and 2.x configs differ: the provider sends the v1 `permission`
+  rules to 1.x (which refuses the v2 `permissions` array) and both to 2.x.
+  The OpenCode 2 server asks for a password, which this provider does not
+  send yet, so use the 1.x CLI from npm for now.
+- Without a model chosen in the session, OpenCode uses its own default (its
+  free models work without an account).
+- A failed model call (for example an expired key) is reported as an error
+  with the next step, not as an empty answer.
+
 AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-plugin-ai` (meta). Once installed and registered, the agent can route prompts, hooks and MCP requests through this provider alongside any others you have configured. The meta plugin handles fan-out, provider selection and capability negotiation.
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
