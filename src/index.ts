@@ -518,12 +518,22 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
   private readonly resolveKeysSet:
     (() => Promise<ReadonlySet<string> | null>) | undefined;
 
+  /**
+   * Base URL for calls that do not depend on a permission mode (model list,
+   * health check, session delete). It reuses the managed server that is
+   * already running, whatever mode it was started for, so a read never
+   * restarts the server under a prompt of another session (BOFF-35901).
+   */
+  private readonly resolveReadBaseUrl: () => Promise<string>;
+
   constructor(
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
     resolveKeysSet?: () => Promise<ReadonlySet<string> | null>,
+    resolveReadBaseUrl?: () => Promise<string>,
   ) {
     this.resolveBaseUrl = resolveBaseUrl;
     this.resolveKeysSet = resolveKeysSet;
+    this.resolveReadBaseUrl = resolveReadBaseUrl ?? (() => resolveBaseUrl());
   }
 
   /**
@@ -535,7 +545,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     baseUrl?: string,
     options: { refresh?: boolean } = {},
   ): Promise<OpenCodeModelCatalog> {
-    const url = baseUrl ?? (await this.resolveBaseUrl());
+    const url = baseUrl ?? (await this.resolveReadBaseUrl());
     const cached = this.catalogCache;
     if (
       !options.refresh &&
@@ -588,7 +598,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
 
   async destroyRemoteSession(remoteSessionId: string): Promise<void> {
     try {
-      const baseUrl = await this.resolveBaseUrl();
+      const baseUrl = await this.resolveReadBaseUrl();
       await fetch(`${baseUrl}/session/${remoteSessionId}`, {
         method: "DELETE",
       });
@@ -705,7 +715,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     let baseUrl = "";
     try {
-      baseUrl = await this.resolveBaseUrl();
+      baseUrl = await this.resolveReadBaseUrl();
       const res = await fetch(`${baseUrl}/api/health`, {
         method: "GET",
         signal: AbortSignal.timeout(5000),
@@ -915,6 +925,47 @@ export class OpenCodeServerManager {
     return this.starting;
   }
 
+  /**
+   * The server for a call that does not depend on the permission mode (model
+   * list, health check, session delete). A managed server that is running or
+   * starting is reused whatever mode it was started for, so such a call never
+   * restarts it under another session's prompt. A server is started (through
+   * `ensure`) only when none is running (BOFF-35901).
+   */
+  async ensureAnyMode(
+    resolveEnv: () => Promise<Record<string, string>>,
+    log: (level: "info" | "error" | "debug", msg: string) => void,
+  ): Promise<string> {
+    const external = process.env["OPENCODE_URL"]?.trim();
+    if (external) return external;
+    const reused = await this.reuseRunningOrStarting();
+    if (reused) return reused;
+    const env = await resolveEnv();
+    // A prompt may have started a server while the env was resolved: reuse it
+    // rather than restarting it with this call's mode.
+    const reusedAfterEnv = await this.reuseRunningOrStarting();
+    if (reusedAfterEnv) return reusedAfterEnv;
+    return this.ensure(async () => env, log);
+  }
+
+  /**
+   * The managed server that is running, or the one being started (awaited),
+   * whatever its mode; null when there is none or its start failed.
+   */
+  private async reuseRunningOrStarting(): Promise<string | null> {
+    if (this.baseUrl && this.proc && this.proc.exitCode === null) {
+      return this.baseUrl;
+    }
+    if (!this.starting) return null;
+    const generation = this.shutdownGeneration;
+    try {
+      return await this.starting;
+    } catch (err) {
+      if (this.shutdownGeneration !== generation) throw err;
+      return null;
+    }
+  }
+
   private async defaultHealthy(baseUrl: string): Promise<boolean> {
     try {
       const res = await fetch(`${baseUrl}/api/health`, {
@@ -1064,6 +1115,17 @@ class OpenCodeProvider implements AIAgentProvider {
   ): Promise<string> {
     return this.server.ensure(
       () => this.resolveCliEnv(permissionMode),
+      (level, msg) => this.log(level, msg),
+    );
+  }
+
+  /**
+   * Server for calls that do not depend on the permission mode: reuses the
+   * running managed server whatever its mode (BOFF-35901).
+   */
+  private async resolveReadServerBaseUrl(): Promise<string> {
+    return this.server.ensureAnyMode(
+      () => this.resolveCliEnv(),
       (level, msg) => this.log(level, msg),
     );
   }
@@ -1614,6 +1676,7 @@ class OpenCodeProvider implements AIAgentProvider {
     this.adapter = new OpenCodeSdkAdapter(
       (permissionMode) => this.resolveServerBaseUrl(permissionMode),
       () => this.forwardedKeysSet(),
+      () => this.resolveReadServerBaseUrl(),
     );
     return this.adapter;
   }

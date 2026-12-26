@@ -247,3 +247,128 @@ describe("OpenCodeServerManager isolation & resolveEnv ordering (BOFF-17624)", (
     expect(existsSync(envAfterA["XDG_DATA_HOME"]!)).toBe(false);
   });
 });
+
+describe("Mode-independent calls reuse the running server (BOFF-35901)", () => {
+  const fullAutoEnv = {
+    OPENAI_API_KEY: "sk-a",
+    XDG_DATA_HOME: "/tmp/opencode-a",
+    OPENCODE_PERMISSION: JSON.stringify({ "*": "allow" }),
+  };
+  const acceptEditsEnv = {
+    OPENAI_API_KEY: "sk-a",
+    XDG_DATA_HOME: "/tmp/opencode-a",
+    OPENCODE_PERMISSION: JSON.stringify({ bash: "ask" }),
+  };
+
+  function fakeManager(spawned: FakeProc[]): OpenCodeServerManager {
+    const running = new Set<number>();
+    return new OpenCodeServerManager({
+      allocatePortFn: async () => 46000 + spawned.length,
+      healthCheckFn: async (baseUrl: string) =>
+        running.has(Number(new URL(baseUrl).port)),
+      spawnFn: ((cmd: string[], opts?: { env?: Record<string, string> }) => {
+        const port = Number(cmd[cmd.indexOf("--port") + 1]);
+        running.add(port);
+        const proc: FakeProc = {
+          exitCode: null,
+          killed: false,
+          kill() {
+            this.killed = true;
+            this.exitCode = 0;
+            running.delete(port);
+          },
+          cmd: [...cmd],
+          env: { ...(opts?.env ?? {}) },
+        };
+        spawned.push(proc);
+        return proc;
+      }) as unknown as typeof Bun.spawn,
+      sleepFn: async () => {},
+      maxHealthAttempts: 3,
+    });
+  }
+
+  it("a model-list call while a fullAuto server runs does not restart it", async () => {
+    const spawned: FakeProc[] = [];
+    const mgr = fakeManager(spawned);
+    try {
+      const promptUrl = await mgr.ensure(
+        async () => fullAutoEnv,
+        () => {},
+      );
+      let readEnvResolved = false;
+      const readUrl = await mgr.ensureAnyMode(
+        async () => {
+          readEnvResolved = true;
+          return acceptEditsEnv;
+        },
+        () => {},
+      );
+      expect(readUrl).toBe(promptUrl);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.killed).toBe(false);
+      expect(readEnvResolved).toBe(false);
+
+      // The next fullAuto prompt still finds its own server.
+      const again = await mgr.ensure(
+        async () => fullAutoEnv,
+        () => {},
+      );
+      expect(again).toBe(promptUrl);
+      expect(spawned).toHaveLength(1);
+    } finally {
+      mgr.shutdown();
+    }
+  });
+
+  it("joins a server that is still starting instead of starting a second one", async () => {
+    const spawned: FakeProc[] = [];
+    const mgr = fakeManager(spawned);
+    try {
+      const starting = mgr.ensure(
+        async () => fullAutoEnv,
+        () => {},
+      );
+      const read = mgr.ensureAnyMode(
+        async () => acceptEditsEnv,
+        () => {},
+      );
+      const [a, b] = await Promise.all([starting, read]);
+      expect(b).toBe(a);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.killed).toBe(false);
+    } finally {
+      mgr.shutdown();
+    }
+  });
+
+  it("starts a server when none is running", async () => {
+    const spawned: FakeProc[] = [];
+    const mgr = fakeManager(spawned);
+    try {
+      const url = await mgr.ensureAnyMode(
+        async () => acceptEditsEnv,
+        () => {},
+      );
+      expect(url).toBe("http://localhost:46000");
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.env["OPENCODE_PERMISSION"]).toBe(
+        acceptEditsEnv.OPENCODE_PERMISSION,
+      );
+    } finally {
+      mgr.shutdown();
+    }
+  });
+
+  it("uses OPENCODE_URL without starting anything", async () => {
+    process.env["OPENCODE_URL"] = "http://127.0.0.1:4998";
+    const spawned: FakeProc[] = [];
+    const mgr = fakeManager(spawned);
+    const url = await mgr.ensureAnyMode(
+      async () => acceptEditsEnv,
+      () => {},
+    );
+    expect(url).toBe("http://127.0.0.1:4998");
+    expect(spawned).toHaveLength(0);
+  });
+});

@@ -41,6 +41,9 @@ when the global npm folder is not writable). The CLI is found on PATH or in
   (with an API key or sign-in, plus its free `opencode` models). The model it
   uses by default is listed first and marked `isDefault`; the web app starts
   a new session on it.
+  Listing models, the health check and deleting a session use the OpenCode
+  server that is already running, whatever permission mode it was started
+  for, so they never restart it under a prompt of another session.
 - A model OpenCode cannot use is reported with the cause and the next step,
   for example "it has no API key or sign-in for the provider 'anthropic'",
   with the models it can use and the key to set
