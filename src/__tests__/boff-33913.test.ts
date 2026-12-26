@@ -74,6 +74,19 @@ describe("OpenCode readiness, default model and installer", () => {
     expect(missing.nextStep).toContain("opencode-ai@1");
   });
 
+  it("tells an installed CLI that fails apart from a missing one", async () => {
+    const broken = await opencodeReadiness({
+      ...host("1.19.6"),
+      run: () => ({ exitCode: 1, stdout: "", stderr: "boom" }),
+    });
+    expect(broken).toMatchObject({ installed: true, ready: false });
+    expect(broken.message).toBe(
+      "OpenCode CLI is installed at /usr/bin/opencode but `opencode --version` failed.",
+    );
+    expect(broken.nextStep).toContain("vibe ai install opencode");
+    expect((await opencodeReadiness(host(null))).installed).toBe(false);
+  });
+
   it("shows an OpenCode 2 install as not ready, with the 1.x install step", async () => {
     const v2 = await opencodeReadiness(host("2.0.1"));
     expect(v2).toMatchObject({ installed: true, ready: false });
