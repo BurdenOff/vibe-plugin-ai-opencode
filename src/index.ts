@@ -13,6 +13,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
+  catalogToModelInfos,
+  describePromptFailure,
+  normalizeRequestedModel,
+  parseModelCatalog,
+  splitOpenCodeModel,
+  type OpenCodeModelCatalog,
+  type OpenCodeProvidersResponse,
+} from "./models.js";
+import {
   cliVersion,
   hostEnv,
   installNpmCli,
@@ -56,6 +65,8 @@ interface AIModelInfo {
   supportsStreaming: boolean;
   inputPricePerMToken: number;
   outputPricePerMToken: number;
+  /** The model a new session should start with (BOFF-35901). */
+  isDefault?: boolean;
 }
 
 interface AIProviderCapabilities {
@@ -265,11 +276,11 @@ function cliBin(): string {
 
 const DISPLAY_NAME = "OpenCode";
 /**
- * No model chosen: let OpenCode use its own configured default (which works
- * without any account on its free models) instead of forcing a model that
- * needs an Anthropic key (BOFF-33913). Reported as this label in stats.
+ * No model chosen (empty, `default` or this label; see
+ * normalizeRequestedModel): OpenCode uses its own configured default, which
+ * works without any account on its free models (BOFF-33913). Reported as this
+ * label in stats.
  */
-const DEFAULT_MODEL = "";
 const DEFAULT_MODEL_LABEL = "opencode-default";
 const DEFAULT_PORT = 3100;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
@@ -284,20 +295,8 @@ const CLI_NPM_PACKAGE = "opencode-ai";
 export const SUPPORTED_OPENCODE_MAJOR = 1;
 const CLI_NPM_SPEC = `${CLI_NPM_PACKAGE}@${SUPPORTED_OPENCODE_MAJOR}`;
 
-const OPENCODE_FALLBACK_MODELS = [
-  "anthropic/claude-sonnet-4-20250514",
-  "anthropic/claude-sonnet-4-5-20250929",
-  "openai/gpt-5.5",
-  "openai/gpt-5.5-pro",
-  "openrouter/anthropic/claude-sonnet-4",
-  "openrouter/openai/gpt-5.5",
-  "openrouter/google/gemini-2.5-flash",
-  "opencode/claude-sonnet-4",
-  "opencode/claude-sonnet-4-5",
-  "opencode/gpt-5.5",
-  "opencode/gpt-5.5-pro",
-  "opencode/gemini-3-flash",
-];
+/** How long a read of OpenCode's model list is reused. */
+const MODEL_CATALOG_TTL_MS = 30_000;
 
 /** The OpenCode server message response: `{ info: {...}, parts: [...] }`. */
 interface OpenCodeMessageResponse {
@@ -312,24 +311,6 @@ interface OpenCodeMessageResponse {
     };
   };
   parts?: Array<{ type?: string; text?: string }>;
-}
-
-/**
- * Split a `provider/model` id into the `{ providerID, modelID }` shape the
- * OpenCode server expects. The provider is the first segment; everything after
- * the first `/` is the model id (model ids can themselves contain slashes,
- * e.g. `openrouter/openai/gpt-4o-mini`).
- */
-function splitOpenCodeModel(model: string): {
-  providerID: string;
-  modelID: string;
-} {
-  const slash = model.indexOf("/");
-  if (slash === -1) return { providerID: "opencode", modelID: model };
-  return {
-    providerID: model.slice(0, slash),
-    modelID: model.slice(slash + 1),
-  };
 }
 
 /**
@@ -381,24 +362,6 @@ function extractMessageText(data: OpenCodeMessageResponse): string {
     .map((p) => p.text ?? "")
     .join("")
     .trim();
-}
-
-function toOpenCodeModelInfo(id: string): AIModelInfo {
-  return {
-    id,
-    name: id,
-    provider: PROVIDER_NAME,
-    contextWindow: 0,
-    maxOutputTokens: 0,
-    supportsVision: false,
-    supportsStreaming: true,
-    inputPricePerMToken: 0,
-    outputPricePerMToken: 0,
-  };
-}
-
-function fallbackModels(): AIModelInfo[] {
-  return OPENCODE_FALLBACK_MODELS.map(toOpenCodeModelInfo);
 }
 
 /**
@@ -541,10 +504,55 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
    * resolves the live base URL with the session's permissionMode before calling
    * the server.
    */
+  private catalogCache: {
+    baseUrl: string;
+    at: number;
+    catalog: OpenCodeModelCatalog;
+  } | null = null;
+
   constructor(
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
   ) {
     this.resolveBaseUrl = resolveBaseUrl;
+  }
+
+  /**
+   * The models OpenCode can use now (providers with a key or sign-in, plus
+   * its free models) from its server's `GET /config/providers`, reused for
+   * 30 s per server (BOFF-35901).
+   */
+  async modelCatalog(
+    baseUrl?: string,
+    options: { refresh?: boolean } = {},
+  ): Promise<OpenCodeModelCatalog> {
+    const url = baseUrl ?? (await this.resolveBaseUrl());
+    const cached = this.catalogCache;
+    if (
+      !options.refresh &&
+      cached &&
+      cached.baseUrl === url &&
+      Date.now() - cached.at < MODEL_CATALOG_TTL_MS
+    ) {
+      return cached.catalog;
+    }
+    const res = await fetch(`${url}/config/providers`, {
+      method: "GET",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(
+        `OpenCode did not list its models (HTTP ${res.status}). Run \`vibe ai check\` to see whether OpenCode is ready.`,
+      );
+    }
+    const catalog = parseModelCatalog(
+      (await res.json()) as OpenCodeProvidersResponse,
+    );
+    this.catalogCache = { baseUrl: url, at: Date.now(), catalog };
+    return catalog;
+  }
+
+  async listModels(): Promise<AIModelInfo[]> {
+    return catalogToModelInfos(await this.modelCatalog(), PROVIDER_NAME);
   }
 
   async createRemoteSession(config: AISessionConfig): Promise<string> {
@@ -599,6 +607,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     const effectiveMode = normalizePermissionMode(config.permissionMode);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
     const permPayload = buildMessagePermissionPayload(effectiveMode);
+    const requestedModel = normalizeRequestedModel(model);
     // OpenCode server: POST /session/{id}/message runs the prompt to completion
     // and returns { info: {...usage...}, parts: [{type:"text",text}, ...] }.
     const res = await fetch(`${baseUrl}/session/${sessionId}/message`, {
@@ -606,14 +615,29 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         parts: [{ type: "text", text: prompt }],
-        ...(model ? { model: splitOpenCodeModel(model) } : {}),
+        ...(requestedModel
+          ? { model: splitOpenCodeModel(requestedModel) }
+          : {}),
         ...permPayload,
       }),
     });
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`OpenCode prompt failed (${res.status}): ${errText}`);
+      // OpenCode answers a model it cannot use with HTTP 500 "UnknownError"
+      // and keeps the reason in its own log; compare the model with the list
+      // of usable ones to name the cause and the next step (BOFF-35901).
+      const catalog = await this.modelCatalog(baseUrl, { refresh: true }).catch(
+        () => null,
+      );
+      throw new Error(
+        describePromptFailure({
+          status: res.status,
+          body: errText,
+          model: requestedModel,
+          catalog,
+        }),
+      );
     }
 
     const data = (await res.json()) as OpenCodeMessageResponse;
@@ -1202,8 +1226,11 @@ class OpenCodeProvider implements AIAgentProvider {
 
   async listModels(): Promise<AIModelInfo[]> {
     const adapter = this.getAdapter();
+    // From the OpenCode server, so the list holds only models it can use on
+    // this agent; an error (OpenCode not installed or not starting) reaches
+    // the model route, which then answers an empty list (BOFF-35901).
     if (adapter.listModels) return adapter.listModels();
-    return fallbackModels();
+    return [];
   }
 
   async cancelRequest(sessionId: string): Promise<void> {
@@ -1312,7 +1339,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const startTime = Date.now();
 
     const fullPrompt = this.buildFullPrompt(prompt, context, session);
-    const model = session.config.model || DEFAULT_MODEL;
+    const model = normalizeRequestedModel(session.config.model);
     const adapter = this.getAdapter();
 
     try {
@@ -1371,7 +1398,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const startTime = Date.now();
 
     const fullPrompt = this.buildFullPrompt(prompt, context, session);
-    const model = session.config.model || DEFAULT_MODEL;
+    const model = normalizeRequestedModel(session.config.model);
     const adapter = this.getAdapter();
 
     try {
@@ -1524,7 +1551,7 @@ class OpenCodeProvider implements AIAgentProvider {
     extras?: Record<string, unknown>;
   }): Promise<{ text: string; usage?: unknown }> {
     const adapter = new OpenCodeSdkAdapter(() => this.resolveServerBaseUrl());
-    const model = opts.model ?? DEFAULT_MODEL;
+    const model = normalizeRequestedModel(opts.model);
     const config: AISessionConfig = {
       name: "vibe-ai-sdk",
       agentType: PROVIDER_NAME,

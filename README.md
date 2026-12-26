@@ -34,8 +34,18 @@ when the global npm folder is not writable). The CLI is found on PATH or in
   The OpenCode 2 server asks for a password, which this provider does not
   send yet, so installs are pinned to `opencode-ai@1`. An installed 2.x CLI
   is shown as not ready, and the prereq install replaces it with 1.x.
-- Without a model chosen in the session, OpenCode uses its own default (its
-  free models work without an account).
+- Without a model chosen in the session (empty or `default`), OpenCode uses
+  its own default (its free models work without an account).
+- The model list (`GET /api/ai/models/opencode`, the web app's model picker)
+  comes from OpenCode itself: only the providers it can use on this agent
+  (with an API key or sign-in, plus its free `opencode` models). The model it
+  uses by default is listed first and marked `isDefault`; the web app starts
+  a new session on it.
+- A model OpenCode cannot use is reported with the cause and the next step,
+  for example "it has no API key or sign-in for the provider 'anthropic'",
+  with the models it can use and the key to set
+  (`vibe config --set ANTHROPIC_API_KEY`), instead of OpenCode's
+  "Unexpected server error".
 - A failed model call (for example an expired key) is reported as an error
   with the next step, not as an empty answer.
 
