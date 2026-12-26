@@ -1689,13 +1689,22 @@ export async function opencodeReadiness(
   message: string;
   nextStep?: string;
 }> {
-  const version = await cliVersion(CLI_COMMAND, host);
-  if (!version) {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
     return {
       installed: false,
       ready: false,
       message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
       nextStep: `Run \`vibe ai install opencode\` (or Plugins > OpenCode > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = await cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep: `Reinstall it with \`vibe ai install opencode\` (by hand: ${INSTALL_HINT}), then press Check again.`,
     };
   }
   const parsed = parseVersion(version);
