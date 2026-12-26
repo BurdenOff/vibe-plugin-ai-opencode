@@ -230,8 +230,29 @@ export function parseOpenCodeError(text: string): {
   }
 }
 
-/** Environment variable names OpenCode reads a provider's key from. */
-const KNOWN_KEY_NAMES: Record<string, string> = {
+/**
+ * The provider keys the agent passes to the OpenCode server it manages. The
+ * server runs with a curated environment and its own data folder, so a key
+ * that is not in this list never reaches OpenCode, whatever the user sets.
+ * `resolveCliEnv` in index.ts forwards exactly these names, and the errors
+ * below suggest `vibe config --set` only for them.
+ */
+export const FORWARDED_KEY_NAMES: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENCODE_API_KEY",
+];
+
+const FORWARDED_KEYS = new Set(FORWARDED_KEY_NAMES);
+
+/** The forwarded key OpenCode reads for each provider it knows. */
+const PROVIDER_KEY_NAMES: Record<string, string> = {
   anthropic: "ANTHROPIC_API_KEY",
   openai: "OPENAI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
@@ -242,11 +263,24 @@ const KNOWN_KEY_NAMES: Record<string, string> = {
   opencode: "OPENCODE_API_KEY",
 };
 
-function keyNameFor(providerID: string): string {
+/**
+ * The key the agent can pass to OpenCode for a provider, or null when the
+ * agent cannot pass any key for it. `providerEnv` is the provider's own list
+ * of key names from OpenCode's catalog, when it is there.
+ */
+export function forwardedKeyNameFor(
+  providerID: string,
+  providerEnv: readonly string[] = [],
+): string | null {
   return (
-    KNOWN_KEY_NAMES[providerID] ??
-    `${providerID.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
+    PROVIDER_KEY_NAMES[providerID] ??
+    providerEnv.find((name) => FORWARDED_KEYS.has(name)) ??
+    null
   );
+}
+
+function setKeyStep(keyName: string): string {
+  return `set ${keyName} on the agent with \`vibe config --set ${keyName}\` (it asks for the value), then start a new session`;
 }
 
 function usableExamples(
@@ -277,6 +311,12 @@ export interface PromptFailure {
   model: string;
   /** What OpenCode can use now, or null when it could not be read. */
   catalog: OpenCodeModelCatalog | null;
+  /**
+   * The forwarded keys (FORWARDED_KEY_NAMES) that are set on this agent.
+   * Null when OpenCode runs at OPENCODE_URL, a server the agent does not
+   * start, so keys are set on that server. Left out when not known.
+   */
+  keysSet?: ReadonlySet<string> | null;
 }
 
 /**
@@ -284,7 +324,7 @@ export interface PromptFailure {
  * next step, instead of OpenCode's raw "Unexpected server error".
  */
 export function describePromptFailure(failure: PromptFailure): string {
-  const { status, body, model, catalog } = failure;
+  const { status, body, model, catalog, keysSet } = failure;
   const parsed = parseOpenCodeError(body);
   const defaultHint = catalog?.defaultModel
     ? ` OpenCode's default model on this agent is ${catalog.defaultModel}.`
@@ -293,20 +333,53 @@ export function describePromptFailure(failure: PromptFailure): string {
   if (model && catalog) {
     const { providerID, modelID } = splitOpenCodeModel(model);
     const provider = catalog.providers.find((p) => p.id === providerID);
+    const examples = usableExamples(catalog, provider ? providerID : undefined);
     if (!provider) {
-      const keyName = keyNameFor(providerID);
-      const examples = usableExamples(catalog);
+      const choose = `choose a model OpenCode can use now${examples ? ` (${examples})` : ""}, or leave the model empty for its default`;
+      if (keysSet === null) {
+        return (
+          `OpenCode cannot use the model ${model}: the OpenCode server at OPENCODE_URL has no API key or sign-in for the provider '${providerID}'. ` +
+          `Next step: ${choose}; to use ${providerID}, set its key on that server and restart it.`
+        );
+      }
+      const keyName = forwardedKeyNameFor(providerID);
+      if (!keyName) {
+        return (
+          `OpenCode cannot use the model ${model}: it has no API key or sign-in for the provider '${providerID}' on this agent, ` +
+          `and this agent cannot pass a key for '${providerID}' to OpenCode (it passes only ${FORWARDED_KEY_NAMES.join(", ")}). ` +
+          `Next step: ${choose}, or a model of a provider whose key the agent passes.`
+        );
+      }
+      if (keysSet?.has(keyName)) {
+        return (
+          `OpenCode cannot use the model ${model}: ${keyName} is set on this agent, but OpenCode does not offer the provider '${providerID}' with it. ` +
+          `Next step: check that the key is valid (\`vibe config --set ${keyName}\` replaces it), start a new session, or ${choose}.`
+        );
+      }
       return (
         `OpenCode cannot use the model ${model}: it has no API key or sign-in for the provider '${providerID}' on this agent. ` +
-        `Next step: choose a model OpenCode can use now${examples ? ` (${examples})` : ""}, or leave the model empty for its default; ` +
-        `to use ${providerID}, set ${keyName} on the agent with \`vibe config --set ${keyName}\` (it asks for the value), then start a new session.`
+        `Next step: ${choose}; to use ${providerID}, ${setKeyStep(keyName)}.`
       );
     }
     if (!provider.modelIDs.includes(modelID)) {
-      const examples = usableExamples(catalog, providerID);
+      const choose = `choose one of the ${provider.name} models it lists${examples ? ` (${examples})` : ""}, or leave the model empty for its default`;
+      const keyName =
+        keysSet === null ? null : forwardedKeyNameFor(providerID, provider.env);
+      if (keyName && !keysSet?.has(keyName)) {
+        // Without the provider's key OpenCode lists only the models it offers
+        // for free (OpenCode Zen's paid models need OPENCODE_API_KEY), so a
+        // real model can be missing from the list for that reason alone.
+        const cause = keysSet
+          ? `${keyName} is not set on this agent, so OpenCode lists only the ${provider.name} models it offers without a key`
+          : `if '${modelID}' needs ${keyName}, OpenCode does not list it until the key is set`;
+        return (
+          `OpenCode has no model '${modelID}' it can use for ${provider.name}: ${cause}. ` +
+          `Next step: to use ${modelID}, ${setKeyStep(keyName)}; or ${choose}.${defaultHint}`
+        );
+      }
       return (
         `OpenCode has no model '${modelID}' for ${provider.name}. ` +
-        `Next step: choose one of the ${provider.name} models it lists${examples ? ` (${examples})` : ""}, or leave the model empty for its default.${defaultHint}`
+        `Next step: ${choose}.${defaultHint}`
       );
     }
   }

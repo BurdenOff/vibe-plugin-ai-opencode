@@ -3,6 +3,8 @@ import { OpenCodeSdkAdapter } from "../index.js";
 import {
   catalogToModelInfos,
   describePromptFailure,
+  FORWARDED_KEY_NAMES,
+  forwardedKeyNameFor,
   normalizeRequestedModel,
   parseModelCatalog,
   parseOpenCodeError,
@@ -199,6 +201,19 @@ describe("parseOpenCodeError", () => {
   });
 });
 
+describe("forwardedKeyNameFor", () => {
+  it("maps known providers and only forwarded names from OpenCode's list", () => {
+    expect(forwardedKeyNameFor("google")).toBe("GEMINI_API_KEY");
+    expect(forwardedKeyNameFor("opencode")).toBe("OPENCODE_API_KEY");
+    expect(forwardedKeyNameFor("xai", ["XAI_API_KEY"])).toBeNull();
+    expect(
+      forwardedKeyNameFor("vertex", ["GOOGLE_CLOUD_PROJECT", "GOOGLE_API_KEY"]),
+    ).toBe("GOOGLE_API_KEY");
+    expect(FORWARDED_KEY_NAMES).toContain("OPENCODE_API_KEY");
+    expect(FORWARDED_KEY_NAMES).not.toContain("XAI_API_KEY");
+  });
+});
+
 describe("describePromptFailure", () => {
   const catalog = parseModelCatalog(NO_KEYS);
 
@@ -219,23 +234,96 @@ describe("describePromptFailure", () => {
     expect(text).not.toContain("Unexpected server error");
   });
 
-  it("derives a key name for a provider it does not know", () => {
-    expect(
-      describePromptFailure({
+  it("says the agent cannot pass a key for a provider outside the forwarded list", () => {
+    for (const model of ["xai/grok-4", "github-copilot/gpt-5"]) {
+      const text = describePromptFailure({
         status: 500,
         body: UNKNOWN_500,
-        model: "fireworks-ai/some-model",
+        model,
         catalog,
-      }),
-    ).toContain("FIREWORKS_AI_API_KEY");
+        keysSet: new Set(),
+      });
+      const providerID = model.split("/")[0] ?? "";
+      expect(text).toContain(
+        `this agent cannot pass a key for '${providerID}' to OpenCode (it passes only ANTHROPIC_API_KEY,`,
+      );
+      expect(text).toContain("choose a model OpenCode can use now");
+      expect(text).not.toContain("vibe config --set");
+    }
   });
 
-  it("names the provider's models for an unknown model of a usable provider", () => {
+  it("says a forwarded key that is set but not accepted should be checked", () => {
+    const text = describePromptFailure({
+      status: 500,
+      body: UNKNOWN_500,
+      model: "anthropic/claude-sonnet-4-6",
+      catalog,
+      keysSet: new Set(["ANTHROPIC_API_KEY"]),
+    });
+    expect(text).toContain(
+      "ANTHROPIC_API_KEY is set on this agent, but OpenCode does not offer the provider 'anthropic'",
+    );
+    expect(text).toContain("`vibe config --set ANTHROPIC_API_KEY` replaces it");
+  });
+
+  it("points at the OPENCODE_URL server when the agent does not start OpenCode", () => {
+    const text = describePromptFailure({
+      status: 500,
+      body: UNKNOWN_500,
+      model: "anthropic/claude-sonnet-4-6",
+      catalog,
+      keysSet: null,
+    });
+    expect(text).toContain(
+      "the OpenCode server at OPENCODE_URL has no API key",
+    );
+    expect(text).toContain("set its key on that server and restart it");
+    expect(text).not.toContain("vibe config --set");
+  });
+
+  it("names the provider's key for a paid model when the key is not set", () => {
+    const zen = parseModelCatalog({
+      ...NO_KEYS,
+      providers: (NO_KEYS.providers ?? []).map((p) => ({
+        ...p,
+        name: "OpenCode Zen",
+      })),
+    });
+    const text = describePromptFailure({
+      status: 500,
+      body: UNKNOWN_500,
+      model: "opencode/gpt-5.5",
+      catalog: zen,
+      keysSet: new Set(),
+    });
+    expect(text).toContain(
+      "OpenCode has no model 'gpt-5.5' it can use for OpenCode Zen: OPENCODE_API_KEY is not set on this agent",
+    );
+    expect(text).toContain("`vibe config --set OPENCODE_API_KEY`");
+    expect(text).toContain(
+      "(opencode/big-pickle, opencode/nemotron-3.5-lightning-free)",
+    );
+  });
+
+  it("names the key as a possible cause when it is not known whether it is set", () => {
     const text = describePromptFailure({
       status: 500,
       body: UNKNOWN_500,
       model: "opencode/gpt-5.5",
       catalog,
+    });
+    expect(text).toContain(
+      "if 'gpt-5.5' needs OPENCODE_API_KEY, OpenCode does not list it until the key is set",
+    );
+  });
+
+  it("names the provider's models for an unknown model when its key is set", () => {
+    const text = describePromptFailure({
+      status: 500,
+      body: UNKNOWN_500,
+      model: "opencode/gpt-5.5",
+      catalog,
+      keysSet: new Set(["OPENCODE_API_KEY"]),
     });
     expect(text).toContain("OpenCode has no model 'gpt-5.5' for OpenCode.");
     expect(text).toContain(
@@ -363,6 +451,21 @@ describe("OpenCodeSdkAdapter against an OpenCode-shaped server", () => {
       providerID: "anthropic",
       modelID: "claude-sonnet-4-20250514",
     });
+  });
+
+  it("uses the agent's keys to say a provider's key cannot be passed", async () => {
+    const adapter = new OpenCodeSdkAdapter(
+      async () => baseUrl,
+      async () => new Set<string>(),
+    );
+    let message = "";
+    try {
+      await adapter.sendPrompt("Reply PONG", "xai/grok-4", config, "ses_1");
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toContain("this agent cannot pass a key for 'xai'");
+    expect(message).not.toContain("XAI_API_KEY");
   });
 
   it("says so when OpenCode cannot list its models", async () => {

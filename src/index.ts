@@ -15,6 +15,7 @@ import { Elysia } from "elysia";
 import {
   catalogToModelInfos,
   describePromptFailure,
+  FORWARDED_KEY_NAMES,
   normalizeRequestedModel,
   parseModelCatalog,
   splitOpenCodeModel,
@@ -510,10 +511,19 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     catalog: OpenCodeModelCatalog;
   } | null = null;
 
+  /**
+   * Which forwarded provider keys are set on the agent, so a failed prompt
+   * can name the key to set (see `describePromptFailure`).
+   */
+  private readonly resolveKeysSet:
+    (() => Promise<ReadonlySet<string> | null>) | undefined;
+
   constructor(
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
+    resolveKeysSet?: () => Promise<ReadonlySet<string> | null>,
   ) {
     this.resolveBaseUrl = resolveBaseUrl;
+    this.resolveKeysSet = resolveKeysSet;
   }
 
   /**
@@ -630,12 +640,16 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       const catalog = await this.modelCatalog(baseUrl, { refresh: true }).catch(
         () => null,
       );
+      const keysSet = this.resolveKeysSet
+        ? await this.resolveKeysSet().catch(() => undefined)
+        : undefined;
       throw new Error(
         describePromptFailure({
           status: res.status,
           body: errText,
           model: requestedModel,
           catalog,
+          ...(keysSet !== undefined ? { keysSet } : {}),
         }),
       );
     }
@@ -1148,34 +1162,42 @@ class OpenCodeProvider implements AIAgentProvider {
       const v = process.env[passthrough];
       if (v) env[passthrough] = v;
     }
-    // env var name -> config-bag key (same name here, but kept explicit).
-    const keyNames = [
-      "ANTHROPIC_API_KEY",
-      "OPENAI_API_KEY",
-      "OPENROUTER_API_KEY",
-      "GEMINI_API_KEY",
-      "GOOGLE_API_KEY",
-      "GROQ_API_KEY",
-      "MISTRAL_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "OPENCODE_API_KEY",
-    ];
-    for (const name of keyNames) {
+    return { ...env, ...(await this.resolveProviderKeys()) };
+  }
+
+  /**
+   * The provider keys passed to the managed OpenCode server: each name in
+   * FORWARDED_KEY_NAMES, from the agent env first, then the agent config bag
+   * (env var name and config-bag key are the same).
+   */
+  private async resolveProviderKeys(): Promise<Record<string, string>> {
+    const keys: Record<string, string> = {};
+    for (const name of FORWARDED_KEY_NAMES) {
       const fromEnv = process.env[name]?.trim();
       if (fromEnv) {
-        env[name] = fromEnv;
+        keys[name] = fromEnv;
         continue;
       }
       if (this.hostServices?.getConfig) {
         try {
           const v = (await this.hostServices.getConfig(name))?.trim();
-          if (v) env[name] = v;
+          if (v) keys[name] = v;
         } catch {
           /* ignore a single key lookup failure */
         }
       }
     }
-    return env;
+    return keys;
+  }
+
+  /**
+   * Which forwarded keys are set, for error messages (BOFF-35901). Null when
+   * OPENCODE_URL points at a server the agent does not start: its keys are
+   * set on that server, not passed by the agent.
+   */
+  private async forwardedKeysSet(): Promise<ReadonlySet<string> | null> {
+    if (process.env["OPENCODE_URL"]?.trim()) return null;
+    return new Set(Object.keys(await this.resolveProviderKeys()));
   }
 
   getSupportedModes(): ProviderMode[] {
@@ -1550,7 +1572,10 @@ class OpenCodeProvider implements AIAgentProvider {
     maxTokens?: number;
     extras?: Record<string, unknown>;
   }): Promise<{ text: string; usage?: unknown }> {
-    const adapter = new OpenCodeSdkAdapter(() => this.resolveServerBaseUrl());
+    const adapter = new OpenCodeSdkAdapter(
+      () => this.resolveServerBaseUrl(),
+      () => this.forwardedKeysSet(),
+    );
     const model = normalizeRequestedModel(opts.model);
     const config: AISessionConfig = {
       name: "vibe-ai-sdk",
@@ -1586,8 +1611,9 @@ class OpenCodeProvider implements AIAgentProvider {
     // responses. (A one-shot `opencode run` against a pipe intermittently drops
     // its answer, so we do not use it.) The provider's mode is retained for the
     // UI but does not change the transport here.
-    this.adapter = new OpenCodeSdkAdapter((permissionMode) =>
-      this.resolveServerBaseUrl(permissionMode),
+    this.adapter = new OpenCodeSdkAdapter(
+      (permissionMode) => this.resolveServerBaseUrl(permissionMode),
+      () => this.forwardedKeysSet(),
     );
     return this.adapter;
   }
