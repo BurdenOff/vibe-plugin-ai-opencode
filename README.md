@@ -20,6 +20,14 @@ npm install @vibecontrols/vibe-plugin-ai-opencode
 
 ## How it works
 
+The provider runs one managed `opencode serve` per agent and sends every
+session's prompts to it. Each session works in its own working folder: the
+folder is sent with every call, so OpenCode reads and writes files there and
+not in the agent's home. A session without a working folder uses the folder the
+agent runs in. A working folder that is not an absolute path, or that does not
+exist on the agent, is refused before OpenCode is called, with a message that
+says how to fix it.
+
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm

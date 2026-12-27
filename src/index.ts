@@ -6,11 +6,11 @@
  * Auto-detects mode based on available resources.
  */
 
-import { readFileSync, chmodSync, mkdirSync, rmSync } from "node:fs";
+import { readFileSync, chmodSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { Elysia } from "elysia";
 import {
   catalogToModelInfos,
@@ -250,7 +250,10 @@ interface ProviderAdapter {
   listModels?(): Promise<AIModelInfo[]>;
   cancel?(abortController: AbortController): void;
   createRemoteSession?(config: AISessionConfig): Promise<string>;
-  destroyRemoteSession?(remoteSessionId: string): Promise<void>;
+  destroyRemoteSession?(
+    remoteSessionId: string,
+    config?: AISessionConfig,
+  ): Promise<void>;
 }
 
 // ── Constants ───────────────────────────────────────────────────────────
@@ -492,6 +495,55 @@ export function buildMessagePermissionPayload(
   return { agent: "build" };
 }
 
+// ── Session working directory (BOFF-25846) ──────────────────────────────
+
+/**
+ * The folder a session works in. One managed `opencode serve` serves every
+ * session of the agent, and OpenCode picks the project of a request from its
+ * `directory` query parameter (falling back to the folder the server was
+ * started in, the agent's home). Without it, a session whose working folder is
+ * /home/me/project would read and write files in the agent's home instead.
+ *
+ * Returns undefined when the session has no working folder, so OpenCode keeps
+ * its own default. Throws a clear error when the folder is not usable, before
+ * any file is touched.
+ */
+export function resolveSessionDirectory(
+  workingDirectory: string | undefined,
+  stat: (path: string) => { isDirectory(): boolean } = statSync,
+): string | undefined {
+  const raw = workingDirectory?.trim();
+  if (!raw) return undefined;
+  if (!isAbsolute(raw)) {
+    throw new Error(
+      `The session's working folder "${raw}" is not an absolute path. Pick a full path (for example /home/me/project) in the session settings.`,
+    );
+  }
+  const dir = resolve(raw);
+  let isDir = false;
+  try {
+    isDir = stat(dir).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    throw new Error(
+      `The session's working folder ${dir} does not exist on this agent. Create it, or pick another folder in the session settings, then send the prompt again.`,
+    );
+  }
+  return dir;
+}
+
+/** Adds the session's working folder to an OpenCode server URL (BOFF-25846). */
+export function withSessionDirectory(
+  url: string,
+  directory: string | undefined,
+): string {
+  if (!directory) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}directory=${encodeURIComponent(directory)}`;
+}
+
 // ── SDK Adapter (HTTP API) ──────────────────────────────────────────────
 
 export class OpenCodeSdkAdapter implements ProviderAdapter {
@@ -577,13 +629,18 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
 
   async createRemoteSession(config: AISessionConfig): Promise<string> {
     const mode = normalizePermissionMode(config.permissionMode);
+    const directory = resolveSessionDirectory(config.workingDirectory);
     const baseUrl = await this.resolveBaseUrl(mode);
     // OpenCode server: POST /session creates a session and returns { id, ... }.
-    const res = await fetch(`${baseUrl}/session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
+    // The directory parameter binds it to the session's working folder.
+    const res = await fetch(
+      withSessionDirectory(`${baseUrl}/session`, directory),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      },
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -596,12 +653,20 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     return data.id;
   }
 
-  async destroyRemoteSession(remoteSessionId: string): Promise<void> {
+  async destroyRemoteSession(
+    remoteSessionId: string,
+    config?: AISessionConfig,
+  ): Promise<void> {
     try {
+      const directory = resolveSessionDirectory(config?.workingDirectory);
       const baseUrl = await this.resolveReadBaseUrl();
-      await fetch(`${baseUrl}/session/${remoteSessionId}`, {
-        method: "DELETE",
-      });
+      await fetch(
+        withSessionDirectory(
+          `${baseUrl}/session/${remoteSessionId}`,
+          directory,
+        ),
+        { method: "DELETE" },
+      );
     } catch {
       // Best-effort cleanup
     }
@@ -625,6 +690,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     }
 
     const effectiveMode = normalizePermissionMode(config.permissionMode);
+    const directory = resolveSessionDirectory(config.workingDirectory);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
     const permPayload = buildMessagePermissionPayload(effectiveMode);
     let requestedModel = normalizeRequestedModel(model);
@@ -637,17 +703,23 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     }
     // OpenCode server: POST /session/{id}/message runs the prompt to completion
     // and returns { info: {...usage...}, parts: [{type:"text",text}, ...] }.
-    const res = await fetch(`${baseUrl}/session/${sessionId}/message`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        parts: [{ type: "text", text: prompt }],
-        ...(requestedModel
-          ? { model: splitOpenCodeModel(requestedModel) }
-          : {}),
-        ...permPayload,
-      }),
-    });
+    const res = await fetch(
+      withSessionDirectory(
+        `${baseUrl}/session/${sessionId}/message`,
+        directory,
+      ),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          parts: [{ type: "text", text: prompt }],
+          ...(requestedModel
+            ? { model: splitOpenCodeModel(requestedModel) }
+            : {}),
+          ...permPayload,
+        }),
+      },
+    );
 
     if (!res.ok) {
       const errText = await res.text();
@@ -1583,7 +1655,9 @@ class OpenCodeProvider implements AIAgentProvider {
       if (session.remoteSessionId) {
         const adapter = this.getAdapter();
         if (adapter.destroyRemoteSession) {
-          adapter.destroyRemoteSession(session.remoteSessionId).catch(() => {});
+          adapter
+            .destroyRemoteSession(session.remoteSessionId, session.config)
+            .catch(() => {});
         }
       }
 
