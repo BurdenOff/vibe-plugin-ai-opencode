@@ -34,13 +34,22 @@ when the global npm folder is not writable). The CLI is found on PATH or in
   The OpenCode 2 server asks for a password, which this provider does not
   send yet, so installs are pinned to `opencode-ai@1`. An installed 2.x CLI
   is shown as not ready, and the prereq install replaces it with 1.x.
-- Without a model chosen in the session (empty or `default`), OpenCode uses
-  its own default (its free models work without an account).
+- Without a model chosen in the session (empty or `default`), the provider
+  sends the default model the list marks (its free models work without an
+  account), so a session never starts on an image model.
 - The model list (`GET /api/ai/models/opencode`, the web app's model picker)
   comes from OpenCode itself: only the providers it can use on this agent
   (with an API key or sign-in, plus its free `opencode` models). The model it
   uses by default is listed first and marked `isDefault`; the web app starts
-  a new session on it.
+  a new session on it. Image, speech and embedding models are left out of
+  the list and are never the default, since a chat cannot use them.
+- The agent passes OpenCode only the keys OpenCode reads under the same
+  name: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
+  `GROQ_API_KEY`, `MISTRAL_API_KEY`, `DEEPSEEK_API_KEY` and
+  `OPENCODE_API_KEY`. The Gemini provider's `GEMINI_API_KEY` is not handed
+  to OpenCode: OpenCode's Google provider needs a different variable, so it
+  listed Google models it could not call. Google models appear in OpenCode
+  only when OpenCode itself is set up for Google.
   Listing models, the health check and deleting a session use the OpenCode
   server that is already running, whatever permission mode it was started
   for, so they never restart it under a prompt of another session.

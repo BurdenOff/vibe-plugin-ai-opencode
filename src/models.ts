@@ -19,7 +19,10 @@
 interface OpenCodeServerModel {
   id?: string;
   name?: string;
-  capabilities?: { input?: { image?: boolean } };
+  capabilities?: {
+    input?: { image?: boolean };
+    output?: { text?: boolean; image?: boolean; audio?: boolean };
+  };
   cost?: { input?: number; output?: number };
   limit?: { context?: number; output?: number };
 }
@@ -112,6 +115,24 @@ export function splitOpenCodeModel(model: string): {
   };
 }
 
+/**
+ * Model ids a text chat cannot use: image, speech, live/audio, transcription
+ * and embedding models. OpenCode lists them with the rest (for example
+ * google/gemini-3-pro-image), and its first-listed model became the session
+ * default, so a new session could start on an image model (BOFF-25808).
+ */
+const NON_CHAT_MODEL_ID =
+  /(^|[-_/.])(image|images|tts|live|audio|transcribe|embedding|embed|imagen|veo|dall-e|gpt-image|whisper|banana)([-_/.]|$)/i;
+
+/** Whether a chat session can use this model: it answers in text. */
+export function isChatModel(
+  modelID: string,
+  model: OpenCodeServerModel = {},
+): boolean {
+  if (NON_CHAT_MODEL_ID.test(modelID)) return false;
+  return model.capabilities?.output?.text !== false;
+}
+
 function finiteOrZero(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
@@ -139,7 +160,7 @@ export function parseModelCatalog(
     });
     for (const [key, model] of entries) {
       const modelID = (model.id ?? key).trim();
-      if (!modelID) continue;
+      if (!modelID || !isChatModel(modelID, model)) continue;
       modelIDs.push(modelID);
       models.push({
         id: `${providerID}/${modelID}`,
@@ -236,13 +257,19 @@ export function parseOpenCodeError(text: string): {
  * that is not in this list never reaches OpenCode, whatever the user sets.
  * `resolveCliEnv` in index.ts forwards exactly these names, and the errors
  * below suggest `vibe config --set` only for them.
+ *
+ * GEMINI_API_KEY and GOOGLE_API_KEY are not passed (BOFF-25808). They belong
+ * to the Gemini provider; OpenCode listed its google/* models when it saw
+ * GEMINI_API_KEY, but its Google provider reads GOOGLE_GENERATIVE_AI_API_KEY,
+ * so every prompt failed with "Google Generative AI API key is missing".
+ * The agent does not hand a key to another tool under a different name
+ * without the user knowing, so OpenCode offers Google models only when it is
+ * set up for Google itself.
  */
 export const FORWARDED_KEY_NAMES: readonly string[] = [
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "OPENROUTER_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
   "GROQ_API_KEY",
   "MISTRAL_API_KEY",
   "DEEPSEEK_API_KEY",
@@ -256,7 +283,6 @@ const PROVIDER_KEY_NAMES: Record<string, string> = {
   anthropic: "ANTHROPIC_API_KEY",
   openai: "OPENAI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
-  google: "GEMINI_API_KEY",
   groq: "GROQ_API_KEY",
   mistral: "MISTRAL_API_KEY",
   deepseek: "DEEPSEEK_API_KEY",
