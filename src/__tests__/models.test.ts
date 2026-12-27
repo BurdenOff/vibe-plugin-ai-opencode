@@ -5,6 +5,7 @@ import {
   describePromptFailure,
   FORWARDED_KEY_NAMES,
   forwardedKeyNameFor,
+  isChatModel,
   normalizeRequestedModel,
   parseModelCatalog,
   parseOpenCodeError,
@@ -201,14 +202,80 @@ describe("parseOpenCodeError", () => {
   });
 });
 
+describe("image and other non-chat models (BOFF-25808)", () => {
+  const WITH_GOOGLE: OpenCodeProvidersResponse = {
+    providers: [
+      {
+        id: "google",
+        name: "Google",
+        env: ["GOOGLE_GENERATIVE_AI_API_KEY"],
+        models: {
+          "gemini-3-pro-image": {
+            name: "Nano Banana Pro",
+            capabilities: { output: { text: false, image: true } },
+          },
+          "gemini-3.8-flash-tts": { name: "Gemini 3.8 Flash TTS" },
+          "gemini-embedding-2": { name: "Gemini Embedding" },
+          "gemini-helium": { name: "Gemini Helium" },
+        },
+      },
+    ],
+    default: { google: "gemini-3-pro-image" },
+  };
+
+  it("leaves them out and never makes one the default", () => {
+    const catalog = parseModelCatalog(WITH_GOOGLE);
+    expect(catalog.models.map((m) => m.id)).toEqual(["google/gemini-helium"]);
+    expect(catalog.defaultModel).toBe("google/gemini-helium");
+  });
+
+  it("drops a provider that has only non-chat models", () => {
+    const catalog = parseModelCatalog({
+      providers: [
+        {
+          id: "google",
+          models: { "gemini-3-pro-image": { name: "Nano Banana Pro" } },
+        },
+        ...(NO_KEYS.providers ?? []),
+      ],
+      default: { google: "gemini-3-pro-image", opencode: "big-pickle" },
+    });
+    expect(catalog.providers.map((p) => p.id)).toEqual(["opencode"]);
+    expect(catalog.defaultModel).toBe("opencode/big-pickle");
+  });
+
+  it("tells chat models from image, speech and embedding models", () => {
+    expect(isChatModel("gpt-5.5")).toBe(true);
+    expect(isChatModel("claude-sonnet-5-6")).toBe(true);
+    expect(isChatModel("gemini-3-pro-image")).toBe(false);
+    expect(isChatModel("gpt-image-2")).toBe(false);
+    expect(isChatModel("gemini-3.8-flash-tts")).toBe(false);
+    expect(isChatModel("text-embedding-3-large")).toBe(false);
+    expect(
+      isChatModel("x", { capabilities: { output: { text: false } } }),
+    ).toBe(false);
+  });
+});
+
 describe("forwardedKeyNameFor", () => {
   it("maps known providers and only forwarded names from OpenCode's list", () => {
-    expect(forwardedKeyNameFor("google")).toBe("GEMINI_API_KEY");
+    // The Gemini provider's key is not handed to OpenCode (BOFF-25808).
+    expect(forwardedKeyNameFor("google")).toBeNull();
+    expect(
+      forwardedKeyNameFor("google", [
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+        "GEMINI_API_KEY",
+      ]),
+    ).toBeNull();
+    expect(FORWARDED_KEY_NAMES).not.toContain("GEMINI_API_KEY");
     expect(forwardedKeyNameFor("opencode")).toBe("OPENCODE_API_KEY");
     expect(forwardedKeyNameFor("xai", ["XAI_API_KEY"])).toBeNull();
     expect(
       forwardedKeyNameFor("vertex", ["GOOGLE_CLOUD_PROJECT", "GOOGLE_API_KEY"]),
-    ).toBe("GOOGLE_API_KEY");
+    ).toBeNull();
+    expect(forwardedKeyNameFor("some-gateway", ["OPENAI_API_KEY"])).toBe(
+      "OPENAI_API_KEY",
+    );
     expect(FORWARDED_KEY_NAMES).toContain("OPENCODE_API_KEY");
     expect(FORWARDED_KEY_NAMES).not.toContain("XAI_API_KEY");
   });
@@ -417,7 +484,7 @@ describe("OpenCodeSdkAdapter against an OpenCode-shaped server", () => {
     expect(providerReads - before).toBe(1);
   });
 
-  it("sends no model for `default`, so OpenCode uses its own", async () => {
+  it("sends the listed default for `default`, never OpenCode's own pick", async () => {
     const adapter = new OpenCodeSdkAdapter(async () => baseUrl);
     const result = await adapter.sendPrompt(
       "Reply PONG",
@@ -426,7 +493,10 @@ describe("OpenCodeSdkAdapter against an OpenCode-shaped server", () => {
       "ses_1",
     );
     expect(result.content).toBe("PONG");
-    expect(messageBodies.at(-1)?.["model"]).toBeUndefined();
+    expect(messageBodies.at(-1)?.["model"]).toEqual({
+      providerID: "opencode",
+      modelID: "big-pickle",
+    });
     expect(result.metadata?.["model"]).toBe("big-pickle");
   });
 

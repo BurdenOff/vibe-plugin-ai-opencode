@@ -627,7 +627,14 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     const effectiveMode = normalizePermissionMode(config.permissionMode);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
     const permPayload = buildMessagePermissionPayload(effectiveMode);
-    const requestedModel = normalizeRequestedModel(model);
+    let requestedModel = normalizeRequestedModel(model);
+    if (!requestedModel) {
+      // No model chosen: send the default the model picker shows, which is a
+      // chat model OpenCode can use, rather than leave the choice to OpenCode,
+      // whose first-listed model can be an image model (BOFF-25808).
+      const catalog = await this.modelCatalog(baseUrl).catch(() => null);
+      if (catalog?.defaultModel) requestedModel = catalog.defaultModel;
+    }
     // OpenCode server: POST /session/{id}/message runs the prompt to completion
     // and returns { info: {...usage...}, parts: [{type:"text",text}, ...] }.
     const res = await fetch(`${baseUrl}/session/${sessionId}/message`, {
