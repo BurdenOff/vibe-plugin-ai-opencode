@@ -26,7 +26,9 @@ folder is sent with every call, so OpenCode reads and writes files there and
 not in the agent's home. A session without a working folder uses the folder the
 agent runs in. A working folder that is not an absolute path, or that does not
 exist on the agent, is refused before OpenCode is called, with a message that
-says how to fix it.
+says how to fix it. When `OPENCODE_URL` points at an OpenCode server on another
+machine or in a container, the folder only has to exist on that server, which
+checks it itself.
 
 ## The OpenCode CLI
 

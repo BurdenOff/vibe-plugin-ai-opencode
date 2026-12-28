@@ -57,6 +57,28 @@ describe("resolveSessionDirectory", () => {
   it("refuses a path that is a file, not a folder", () => {
     expect(() => resolveSessionDirectory(file)).toThrow(/does not exist/);
   });
+
+  it("leaves the folder check to an external server at OPENCODE_URL", () => {
+    const missing = join(root, "only-on-the-server");
+    expect(
+      resolveSessionDirectory(missing, undefined, { externalServer: true }),
+    ).toBe(missing);
+    expect(() =>
+      resolveSessionDirectory("project", undefined, { externalServer: true }),
+    ).toThrow(/not an absolute path/);
+  });
+
+  it("reads OPENCODE_URL when the caller does not say", () => {
+    const before = process.env["OPENCODE_URL"];
+    process.env["OPENCODE_URL"] = "http://opencode.example:4096";
+    try {
+      const missing = join(root, "remote-only");
+      expect(resolveSessionDirectory(missing)).toBe(missing);
+    } finally {
+      if (before === undefined) delete process.env["OPENCODE_URL"];
+      else process.env["OPENCODE_URL"] = before;
+    }
+  });
 });
 
 describe("withSessionDirectory", () => {

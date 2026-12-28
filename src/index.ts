@@ -511,6 +511,7 @@ export function buildMessagePermissionPayload(
 export function resolveSessionDirectory(
   workingDirectory: string | undefined,
   stat: (path: string) => { isDirectory(): boolean } = statSync,
+  options: { externalServer?: boolean } = {},
 ): string | undefined {
   const raw = workingDirectory?.trim();
   if (!raw) return undefined;
@@ -520,7 +521,13 @@ export function resolveSessionDirectory(
     );
   }
   const dir = resolve(raw);
-  let isDir = false;
+  // OPENCODE_URL can point at an OpenCode server on another machine or in a
+  // container: the folder lives there, not on this agent, so that server
+  // checks it itself and answers with its own error.
+  const externalServer =
+    options.externalServer ?? Boolean(process.env["OPENCODE_URL"]?.trim());
+  if (externalServer) return dir;
+  let isDir: boolean;
   try {
     isDir = stat(dir).isDirectory();
   } catch {
