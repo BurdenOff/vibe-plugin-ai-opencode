@@ -30,6 +30,24 @@ says how to fix it. When `OPENCODE_URL` points at an OpenCode server on another
 machine or in a container, the folder only has to exist on that server, which
 checks it itself.
 
+## Permission modes
+
+The mode chosen for a session in the web app decides what OpenCode may do
+without asking:
+
+| Mode | File edits | Shell commands |
+|---|---|---|
+| Plan (read-only) | refused | refused |
+| Accept edits (default) | allowed | refused |
+| Full Auto | allowed | allowed |
+
+In Accept edits a shell command the model wants (for example `git commit` or
+a test run) is refused at once and the model is told, so the reply ends with
+what it would have run. Choose Full Auto for a session that should run
+commands. Shell commands are never left waiting for an approval: agent AI
+sessions have no per-command approval yet, and an unanswered request used to
+keep the turn on "Thinking..." forever.
+
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm

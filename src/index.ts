@@ -448,18 +448,26 @@ export function buildPermissionEnv(
     };
   }
 
-  // acceptEdits (default): allow file edits, gate shell commands
+  // acceptEdits (default): allow file edits, refuse shell commands.
+  //
+  // Shell commands are refused rather than set to "ask" (BOFF-36881):
+  // nothing answers OpenCode's permission requests (this provider does not
+  // relay them and agent AI sessions have no per-command approval), so an
+  // "ask" rule made OpenCode wait forever and the turn never ended. A refusal
+  // reaches the model at once, the model reports it, and the turn finishes,
+  // which is how the Claude provider behaves in `--permission-mode
+  // acceptEdits`. Full Auto is the mode that runs commands.
   const v1Perm = {
     edit: "allow",
     write: "allow",
     patch: "allow",
-    bash: "ask",
+    bash: "deny",
   };
   const v2Perms = [
     { action: "edit", resource: "*", effect: "allow" },
     { action: "write", resource: "*", effect: "allow" },
     { action: "patch", resource: "*", effect: "allow" },
-    { action: "bash", resource: "*", effect: "ask" },
+    { action: "bash", resource: "*", effect: "deny" },
   ];
   return {
     OPENCODE_PERMISSION: JSON.stringify(v1Perm),
