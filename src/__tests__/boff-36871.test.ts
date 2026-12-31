@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createPlugin, opencodeReadiness } from "../index.js";
+import { createPlugin, launchBinary, opencodeReadiness } from "../index.js";
 import {
   findOpenCode,
   forgetOpenCodeLookup,
@@ -177,6 +177,25 @@ describe("OpenCode 2 next to the provider's OpenCode 1 (BOFF-36871)", () => {
     const state = await opencodeReadiness(host);
     expect(state).toMatchObject({ ready: true, version: "1.19.6" });
     expect(state.message).toContain("your OpenCode 2.x");
+  });
+
+  it("launches the provider's own OpenCode 1 before any lookup after a reload", () => {
+    const managedBin = join(
+      managedOpenCodeDir({ ...hostEnv(), home: "/home/u" }),
+      "node_modules",
+      "opencode-ai",
+      "bin",
+      "opencode.exe",
+    );
+    const host = fakeHost(
+      { [v2]: "opencode v2.7.0" },
+      { managed: { bin: managedBin, version: "1.19.6" } },
+    );
+    forgetOpenCodeLookup();
+    expect(launchBinary(host)).toBe(managedBin);
+    expect(launchBinary(fakeHost({ [v2]: "opencode v2.7.0" }))).toBe(
+      "opencode",
+    );
   });
 
   it("prefers a supported OpenCode on PATH", async () => {

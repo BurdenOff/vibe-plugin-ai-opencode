@@ -33,6 +33,7 @@ import {
   findOpenCode,
   forgetOpenCodeLookup,
   installManagedOpenCode,
+  managedOpenCodeBinary,
   newerOpenCode,
   OPENCODE_NPM_SPEC,
   selectedOpenCodeBinary,
@@ -284,9 +285,21 @@ function platformExeName(base: string): string {
 function cliBin(): string {
   return (
     selectedOpenCodeBinary() ??
+    managedOpenCodeBinary() ??
     resolveCli(CLI_COMMAND) ??
     platformExeName(CLI_COMMAND)
   );
+}
+
+/**
+ * The binary for `vibe ai run`, which needs an answer at once: the copy the
+ * last lookup chose, else the provider's own install (always a supported
+ * major, and not on PATH), else whatever `opencode` PATH finds. Right after
+ * a plugin (re)load no lookup has run yet, so the own install must not be
+ * skipped for an OpenCode 2 that comes first on PATH (BOFF-36871).
+ */
+export function launchBinary(host: VendorCliEnv = hostEnv()): string {
+  return selectedOpenCodeBinary() ?? managedOpenCodeBinary(host) ?? CLI_COMMAND;
 }
 
 const DISPLAY_NAME = "OpenCode";
@@ -1737,7 +1750,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const url = process.env["OPENCODE_URL"]?.trim();
     if (port) env["OPENCODE_PORT"] = port;
     if (url) env["OPENCODE_URL"] = url;
-    return { binary: selectedOpenCodeBinary() ?? CLI_COMMAND, env };
+    return { binary: launchBinary(), env };
   }
 
   async sdkOneShot(opts: {
