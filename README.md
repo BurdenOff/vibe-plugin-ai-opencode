@@ -41,8 +41,7 @@ to `npm install --prefix`. That copy is used only by the provider and does
 not replace or shadow an `opencode` of your own. The CLI is found on PATH,
 in `~/.bun/bin` or in that folder without restarting the agent.
 
-- OpenCode 2 (what the official installer at opencode.ai sets up since late
-  2026) has a new server API that its own description calls experimental,
+- OpenCode 2 (what the official installer at opencode.ai sets up since late 2026) has a new server API that its own description calls experimental,
   with other routes, a password on every request and other events. The
   provider keeps to 1.x: with an OpenCode 2 on PATH it uses its own 1.x copy
   next to it and leaves yours alone; with OpenCode 2 alone it says so and
