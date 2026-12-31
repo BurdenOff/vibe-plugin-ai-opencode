@@ -35,11 +35,11 @@ checks it itself.
 The mode chosen for a session in the web app decides what OpenCode may do
 without asking:
 
-| Mode | File edits | Shell commands |
-|---|---|---|
-| Plan (read-only) | refused | refused |
-| Accept edits (default) | allowed | refused |
-| Full Auto | allowed | allowed |
+| Mode                   | File edits | Shell commands |
+| ---------------------- | ---------- | -------------- |
+| Plan (read-only)       | refused    | refused        |
+| Accept edits (default) | allowed    | refused        |
+| Full Auto              | allowed    | allowed        |
 
 In Accept edits a shell command the model wants (for example `git commit` or
 a test run) is refused at once and the model is told, so the reply ends with
