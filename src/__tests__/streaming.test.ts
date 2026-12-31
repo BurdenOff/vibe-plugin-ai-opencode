@@ -293,6 +293,28 @@ describe("event-stream helpers (BOFF-36870)", () => {
     expect(turn.replyText(undefined, "Final")).toBe("Final");
   });
 
+  it("keeps the streamed lead of a last tool step that was cut short", () => {
+    // Step one is complete; step two starts with a newline and only part of
+    // it streamed before the message endpoint answered.
+    const sent: string[] = [];
+    const forwarder = new TrimmedTextForwarder((t) => sent.push(t));
+    const turn = new OpenCodeTurnText(SESSION, (p) => forwarder.push(p));
+    const feed = (raw: string): void => {
+      for (const event of new SseParser().push(enc.encode(raw)))
+        turn.handle(event);
+    };
+    feed(messageUpdated("m1", "assistant"));
+    feed(partUpdated("p1", "m1", "text"));
+    feed(delta("p1", "m1", "Reading file."));
+    feed(messageUpdated("m2", "assistant"));
+    feed(partUpdated("p2", "m2", "text"));
+    feed(delta("p2", "m2", "\nThe answer is"));
+    const reply = turn.replyText("m2", "The answer is 42.");
+    expect(reply).toBe("Reading file.\n\n\nThe answer is 42.");
+    expect(forwarder.finish(reply)).toBe(true);
+    expect(sent.join("")).toBe(reply);
+  });
+
   it("TrimmedTextForwarder reports a final reply that does not continue the stream", () => {
     const sent: string[] = [];
     const forwarder = new TrimmedTextForwarder((t) => sent.push(t));

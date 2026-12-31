@@ -195,9 +195,22 @@ export class OpenCodeTurnText {
       return (this.raw + separator + finalText).trim();
     }
     const streamed = this.messageText.get(finalMessageId) ?? "";
-    const body = streamed.trim() === finalText ? streamed : finalText;
-    return (this.raw.slice(0, start) + body).trim();
+    return (this.raw.slice(0, start) + finalBody(streamed, finalText)).trim();
   }
+}
+
+/**
+ * The last message's text for the reply. The message endpoint returns it
+ * trimmed, but its streamed start may carry white space (a newline after a
+ * tool step) that was already shown. That start is kept whenever the
+ * streamed text leads into the final text, so the reply continues what was
+ * shown instead of changing it.
+ */
+function finalBody(streamed: string, finalText: string): string {
+  if (streamed.trim() === finalText) return streamed;
+  const lead = /^\s*/u.exec(streamed)?.[0] ?? "";
+  const shown = streamed.slice(lead.length).replace(/\s+$/u, "");
+  return finalText.startsWith(shown) ? lead + finalText : finalText;
 }
 
 /**
