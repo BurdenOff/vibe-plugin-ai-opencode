@@ -33,17 +33,26 @@ checks it itself.
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm
-package named `opencode` is something else). `vibe ai install opencode`, or
-Plugins > OpenCode > Prerequisites in the web app, installs it with
-`bun add -g --trust opencode-ai@1`, falling back to npm (into `~/.npm-global`
-when the global npm folder is not writable). The CLI is found on PATH or in
-`~/.bun/bin` without restarting the agent.
+package named `opencode` is something else) through the OpenCode 1.x server
+API. `vibe ai install opencode`, or Plugins > OpenCode > Prerequisites in the
+web app, installs the newest `opencode-ai@1` into the provider's own folder
+`~/.boff/vibecontrols/tools/opencode-1` with `bun add --trust`, falling back
+to `npm install --prefix`. That copy is used only by the provider and does
+not replace or shadow an `opencode` of your own. The CLI is found on PATH,
+in `~/.bun/bin` or in that folder without restarting the agent.
 
+- OpenCode 2 (what the official installer at opencode.ai sets up since late
+  2026) has a new server API that its own description calls experimental,
+  with other routes, a password on every request and other events. The
+  provider keeps to 1.x: with an OpenCode 2 on PATH it uses its own 1.x copy
+  next to it and leaves yours alone; with OpenCode 2 alone it says so and
+  offers the side-by-side install.
 - OpenCode 1.x and 2.x configs differ: the provider sends the v1 `permission`
   rules to 1.x (which refuses the v2 `permissions` array) and both to 2.x.
-  The OpenCode 2 server asks for a password, which this provider does not
-  send yet, so installs are pinned to `opencode-ai@1`. An installed 2.x CLI
-  is shown as not ready, and the prereq install replaces it with 1.x.
+- A replaced `opencode` binary is noticed at the next check, also when the
+  new one keeps the path and the modification time (npm packages ship one
+  fixed timestamp); loading the plugin again also checks afresh. An
+  `opencode` link whose target is gone is skipped and named with the fix.
 - Without a model chosen in the session (empty or `default`), the provider
   sends the default model the list marks (its free models work without an
   account), so a session never starts on an image model.

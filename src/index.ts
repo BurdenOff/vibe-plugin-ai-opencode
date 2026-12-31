@@ -23,15 +23,22 @@ import {
   type OpenCodeProvidersResponse,
 } from "./models.js";
 import {
-  cliVersion,
   hostEnv,
-  installNpmCli,
-  parseVersion,
   prereqInstallResult,
   resolveCli,
   type InstallOutcome,
   type VendorCliEnv,
 } from "./vendor-cli.js";
+import {
+  findOpenCode,
+  forgetOpenCodeLookup,
+  installManagedOpenCode,
+  newerOpenCode,
+  OPENCODE_NPM_SPEC,
+  selectedOpenCodeBinary,
+  SUPPORTED_OPENCODE_MAJOR,
+  type OpenCodeLookup,
+} from "./opencode-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -270,12 +277,16 @@ function platformExeName(base: string): string {
 }
 
 /**
- * Resolved on every use, not once at load: a CLI installed by
- * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
- * agent's PATH) is found without a restart (BOFF-33913).
+ * The OpenCode the last lookup chose (a supported copy, see findOpenCode),
+ * else the first on PATH. Resolved on every use, not once at load: a CLI
+ * installed by `/prereqs/install` is found without a restart (BOFF-33913).
  */
 function cliBin(): string {
-  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
+  return (
+    selectedOpenCodeBinary() ??
+    resolveCli(CLI_COMMAND) ??
+    platformExeName(CLI_COMMAND)
+  );
 }
 
 const DISPLAY_NAME = "OpenCode";
@@ -289,15 +300,13 @@ const DEFAULT_MODEL_LABEL = "opencode-default";
 const DEFAULT_PORT = 3100;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
-/** The npm package of the OpenCode CLI (`opencode` on npm is another package). */
-const CLI_NPM_PACKAGE = "opencode-ai";
 /**
- * The OpenCode major this provider supports. OpenCode 2 protects its server
- * with a password the provider does not send yet, so installs are pinned to
- * 1.x instead of whatever `latest` is.
+ * The OpenCode major this provider supports (see opencode-cli.ts): OpenCode 2
+ * has a new, still experimental server API, so the provider installs and
+ * uses 1.x next to it (BOFF-36871).
  */
-export const SUPPORTED_OPENCODE_MAJOR = 1;
-const CLI_NPM_SPEC = `${CLI_NPM_PACKAGE}@${SUPPORTED_OPENCODE_MAJOR}`;
+export { SUPPORTED_OPENCODE_MAJOR };
+const CLI_NPM_SPEC = OPENCODE_NPM_SPEC;
 
 /** How long a read of OpenCode's model list is reused. */
 const MODEL_CATALOG_TTL_MS = 30_000;
@@ -331,18 +340,13 @@ export function reportedModel(
 }
 
 /**
- * Major version of the installed OpenCode CLI. `cliVersion` caches the
- * answer per binary, so this is cheap on every managed-server config check.
+ * Major version of the OpenCode the provider runs. Version checks are cached
+ * per binary until it changes, so this is cheap on every config check.
  */
 export async function opencodeCliMajor(
   host: VendorCliEnv = hostEnv(),
 ): Promise<number | null> {
-  // The first run on a fresh machine can take several seconds (OpenCode
-  // migrates its data dir), so allow 30 s.
-  const parsed = parseVersion(
-    await cliVersion(CLI_COMMAND, host, ["--version"], 30_000),
-  );
-  return parsed ? parsed[0] : null;
+  return (await findOpenCode(host)).selected?.major ?? null;
 }
 
 /**
@@ -1195,10 +1199,29 @@ class OpenCodeProvider implements AIAgentProvider {
     this.server = serverManager ?? new OpenCodeServerManager();
   }
 
+  /**
+   * Before a managed server is started: the installed OpenCode copies hold
+   * one the provider supports. An OpenCode 2 alone (or a dead link) would
+   * start a server that never answers this provider, so the reason and the
+   * next step are reported instead (BOFF-36871). A server named by
+   * OPENCODE_URL is not checked here; it answers for itself.
+   */
+  private async ensureUsableOpenCode(): Promise<void> {
+    if (process.env["OPENCODE_URL"]?.trim()) return;
+    const lookup = await findOpenCode();
+    if (lookup.selected) return;
+    if (!newerOpenCode(lookup) && !lookup.dangling.length) return;
+    const state = readinessFromLookup(lookup);
+    throw new Error(
+      state.nextStep ? `${state.message} ${state.nextStep}` : state.message,
+    );
+  }
+
   /** Resolve the OpenCode server base URL, starting a managed server if needed. */
   private async resolveServerBaseUrl(
     permissionMode?: PermissionMode,
   ): Promise<string> {
+    await this.ensureUsableOpenCode();
     return this.server.ensure(
       () => this.resolveCliEnv(permissionMode),
       (level, msg) => this.log(level, msg),
@@ -1210,6 +1233,7 @@ class OpenCodeProvider implements AIAgentProvider {
    * running managed server whatever its mode (BOFF-35901).
    */
   private async resolveReadServerBaseUrl(): Promise<string> {
+    await this.ensureUsableOpenCode();
     return this.server.ensureAnyMode(
       () => this.resolveCliEnv(),
       (level, msg) => this.log(level, msg),
@@ -1713,7 +1737,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const url = process.env["OPENCODE_URL"]?.trim();
     if (port) env["OPENCODE_PORT"] = port;
     if (url) env["OPENCODE_URL"] = url;
-    return { binary: CLI_COMMAND, env };
+    return { binary: selectedOpenCodeBinary() ?? CLI_COMMAND, env };
   }
 
   async sdkOneShot(opts: {
@@ -1867,72 +1891,96 @@ class OpenCodeProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-/**
- * Version of the installed CLI when it is a supported (1.x) release, so a
- * 2.x install counts as missing and the prereq install replaces it.
- */
+/** Version of the OpenCode the provider can run, or null when none. */
 async function getSupportedCliVersion(): Promise<string | null> {
-  const version = await cliVersion(CLI_COMMAND);
-  const parsed = parseVersion(version);
-  return parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR ? null : version;
+  return (await findOpenCode()).selected?.version ?? null;
 }
 
 const INSTALL_HINT = `bun add -g --trust ${CLI_NPM_SPEC}   (or: npm install -g ${CLI_NPM_SPEC})`;
+const INSTALL_STEP =
+  "Run `vibe ai install opencode` (or Plugins > OpenCode > Prerequisites > Install)";
 
-/**
- * Install/readiness state for the provider picker and `vibe ai list`.
- * OpenCode answers on its free default models without any account, so an
- * installed CLI is ready. Does not start the managed server.
- */
-export async function opencodeReadiness(
-  host: VendorCliEnv = hostEnv(),
-): Promise<{
+export interface OpenCodeReadiness {
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-}> {
-  const bin = resolveCli(CLI_COMMAND, host);
-  if (!bin) {
+}
+
+/** A version line without the program name: "opencode v2.7.0" -> "2.7.0". */
+function shortVersion(version: string): string {
+  return version.replace(/^opencode\s+/i, "").replace(/^v(?=\d)/, "");
+}
+
+/** Readiness from a lookup of the installed OpenCode copies. */
+export function readinessFromLookup(lookup: OpenCodeLookup): OpenCodeReadiness {
+  const newer = newerOpenCode(lookup);
+  const selected = lookup.selected;
+  if (selected) {
+    const version = selected.version ?? "installed";
     return {
-      installed: false,
-      ready: false,
-      message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
-      nextStep: `Run \`vibe ai install opencode\` (or Plugins > OpenCode > Prerequisites). By hand: ${INSTALL_HINT}`,
+      installed: true,
+      ready: true,
+      version,
+      message: newer
+        ? `${DISPLAY_NAME} ${shortVersion(version)} (used by VibeControls; your OpenCode ${newer.major}.x at ${newer.bin} is not changed)`
+        : `${DISPLAY_NAME} ${shortVersion(version)}`,
     };
   }
-  const version = await cliVersion(CLI_COMMAND, host);
-  if (!version) {
+  if (newer) {
     return {
       installed: true,
       ready: false,
-      message: `${DISPLAY_NAME} CLI is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      version: newer.version ?? undefined,
+      message: `${DISPLAY_NAME} ${shortVersion(newer.version ?? `${newer.major}`)} is installed at ${newer.bin}, but this provider works with OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x: OpenCode ${newer.major} has a new server interface that is still experimental.`,
+      nextStep: `${INSTALL_STEP} to add OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x for VibeControls only; your OpenCode ${newer.major} stays as it is. Then press Check again.`,
+    };
+  }
+  const broken = lookup.unusable[0];
+  if (broken) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI is installed at ${broken.bin} but \`${CLI_COMMAND} --version\` failed.`,
       nextStep: `Reinstall it with \`vibe ai install opencode\` (by hand: ${INSTALL_HINT}), then press Check again.`,
     };
   }
-  const parsed = parseVersion(version);
-  if (parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR) {
+  const dangling = lookup.dangling[0];
+  if (dangling) {
     return {
-      installed: true,
+      installed: false,
       ready: false,
-      version,
-      message: `${DISPLAY_NAME} ${version} is installed, but this provider supports OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x only (OpenCode 2 asks for a server password it does not send yet).`,
-      nextStep: `Install OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x: ${INSTALL_HINT}. Then press Check again.`,
+      message: `The ${CLI_COMMAND} command at ${dangling} points to a file that no longer exists (left behind when another installer replaced OpenCode).`,
+      nextStep: `Remove that link (\`rm ${dangling}\`), then ${INSTALL_STEP.charAt(0).toLowerCase()}${INSTALL_STEP.slice(1)}. Then press Check again.`,
     };
   }
   return {
-    installed: true,
-    ready: true,
-    version,
-    message: `${DISPLAY_NAME} ${version}`,
+    installed: false,
+    ready: false,
+    message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
+    nextStep: `${INSTALL_STEP}. By hand: ${INSTALL_HINT}`,
   };
 }
 
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`.
+ * OpenCode answers on its free default models without any account, so an
+ * installed, supported CLI is ready. Does not start the managed server.
+ * A replaced binary is noticed at the next check, also when it keeps the
+ * path and the modification time (BOFF-36871).
+ */
+export async function opencodeReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<OpenCodeReadiness> {
+  return readinessFromLookup(await findOpenCode(host));
+}
+
 export function createPrereqsRoutes(
+  // Into the provider's own folder, next to any OpenCode the user installed
+  // (BOFF-36871).
   install: () => InstallOutcome | Promise<InstallOutcome> = () =>
-    // The trust list names the package; the spec carries the pinned major.
-    installNpmCli(CLI_NPM_SPEC, { trust: [CLI_NPM_PACKAGE] }),
+    installManagedOpenCode(),
   version: () =>
     string | null | Promise<string | null> = getSupportedCliVersion,
 ) {
@@ -1960,8 +2008,8 @@ export function createPrereqsRoutes(
       if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
-          message: `${outcome.message} finished, but the opencode command is still not found.`,
-          manual: `add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with \`vibe restart\``,
+          message: `${outcome.message} finished, but OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x still does not run.`,
+          manual: INSTALL_HINT,
         });
       }
       return prereqInstallResult(CLI_COMMAND, {
@@ -1994,6 +2042,8 @@ type OpenCodeVibePlugin = VibePlugin & {
 };
 
 export const createPlugin = (ctx: ProfileContext): OpenCodeVibePlugin => {
+  // A loaded or reloaded plugin checks the installed OpenCode afresh.
+  forgetOpenCodeLookup();
   const provider = new OpenCodeProvider(ctx);
 
   const lifecycle = createLifecycleHooks({
