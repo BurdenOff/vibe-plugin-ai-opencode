@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { Elysia } from "elysia";
 import {
+  OpenCodeTurnText,
+  SseParser,
+  TrimmedTextForwarder,
+} from "./event-stream.js";
+import {
   catalogToModelInfos,
   describePromptFailure,
   FORWARDED_KEY_NAMES,
@@ -321,12 +326,16 @@ const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 export { SUPPORTED_OPENCODE_MAJOR };
 const CLI_NPM_SPEC = OPENCODE_NPM_SPEC;
 
+/** How long the event stream may take to open before a reply is sent. */
+const EVENT_STREAM_OPEN_TIMEOUT_MS = 5_000;
+
 /** How long a read of OpenCode's model list is reused. */
 const MODEL_CATALOG_TTL_MS = 30_000;
 
 /** The OpenCode server message response: `{ info: {...}, parts: [...] }`. */
 interface OpenCodeMessageResponse {
   info?: {
+    id?: string;
     modelID?: string;
     tokens?: { input?: number; output?: number };
     /** Set when the model call failed (expired key, no provider, ...). */
@@ -785,6 +794,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
         mode: "sdk",
         provider: PROVIDER_NAME,
         model: data.info?.modelID,
+        ...(data.info?.id ? { messageId: data.info.id } : {}),
       },
     };
   }
@@ -802,17 +812,102 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     remoteSessionId?: string;
     metadata?: Record<string, unknown>;
   }> {
-    // The OpenCode message endpoint runs to completion server-side; emit the
-    // final assistant text as a single chunk so the streaming contract holds.
-    const result = await this.sendPrompt(
-      prompt,
-      model,
-      config,
-      remoteSessionId,
+    // The message endpoint answers only when the reply is complete, so the
+    // text is read from the server's event stream while it runs
+    // (BOFF-36870). Without the event stream the reply arrives in one piece,
+    // as before.
+    const sessionId = remoteSessionId;
+    const directory = resolveSessionDirectory(config.workingDirectory);
+    const forwarder = new TrimmedTextForwarder((piece) =>
+      onChunk({ type: "text", content: piece }),
     );
-    if (result.content) onChunk({ type: "text", content: result.content });
+    let live: OpenCodeTurnText | null = null;
+    let events: { close: () => void } | null = null;
+    if (sessionId) {
+      const turn = new OpenCodeTurnText(sessionId, (piece) => {
+        if (events) forwarder.push(piece);
+      });
+      events = await this.openEventStream(
+        await this.resolveBaseUrl(
+          normalizePermissionMode(config.permissionMode),
+        ),
+        directory,
+        (json) => turn.handle(json),
+      );
+      if (events) live = turn;
+    }
+    let result: Awaited<ReturnType<OpenCodeSdkAdapter["sendPrompt"]>>;
+    try {
+      result = await this.sendPrompt(prompt, model, config, remoteSessionId);
+    } finally {
+      // Late events after the answer are not shown; the answer below is.
+      const open = events;
+      events = null;
+      open?.close();
+    }
+    const messageId = result.metadata?.["messageId"];
+    const content = live
+      ? live.replyText(
+          typeof messageId === "string" ? messageId : undefined,
+          result.content,
+        )
+      : result.content;
+    // Sends what the reply has beyond the streamed text, so the pieces add
+    // up to the reply that is returned and saved.
+    forwarder.finish(content);
     onChunk({ type: "done", content: "" });
-    return result;
+    return {
+      ...result,
+      content,
+      outputTokens:
+        content === result.content
+          ? result.outputTokens
+          : Math.max(result.outputTokens, Math.ceil(content.length / 4)),
+    };
+  }
+
+  /**
+   * Subscribe to the server's event stream and pass each event's JSON on.
+   * Resolves once the stream is open (so no early text is missed), or null
+   * when it cannot be opened within a few seconds.
+   */
+  private async openEventStream(
+    baseUrl: string,
+    directory: string | undefined,
+    onEvent: (json: string) => void,
+  ): Promise<{ close: () => void } | null> {
+    const controller = new AbortController();
+    const close = (): void => controller.abort();
+    const opened = setTimeout(close, EVENT_STREAM_OPEN_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(withSessionDirectory(`${baseUrl}/event`, directory), {
+        headers: { Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+    } catch {
+      clearTimeout(opened);
+      return null;
+    }
+    clearTimeout(opened);
+    if (!res.ok || !res.body) {
+      close();
+      return null;
+    }
+    const parser = new SseParser();
+    const reader = res.body.getReader();
+    void (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          for (const json of parser.push(value)) onEvent(json);
+        }
+      } catch {
+        // Closed by us, or the stream broke: the final answer still comes.
+      }
+    })();
+    return { close };
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {

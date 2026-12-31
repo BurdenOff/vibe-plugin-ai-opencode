@@ -30,6 +30,12 @@ says how to fix it. When `OPENCODE_URL` points at an OpenCode server on another
 machine or in a container, the folder only has to exist on that server, which
 checks it itself.
 
+A streamed reply is read from the server's event stream (`GET /event`) while
+OpenCode writes it, so the chat shows the text as it grows. The pieces add up
+to the reply that is saved. When a reply has tool steps, the text OpenCode
+wrote before each tool call stays in the reply, separated by a blank line. If
+the event stream cannot be opened, the reply arrives in one piece.
+
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm
