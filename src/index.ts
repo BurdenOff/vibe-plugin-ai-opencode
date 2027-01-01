@@ -1015,6 +1015,94 @@ async function allocateAvailablePort(preferredPort?: number): Promise<number> {
   );
 }
 
+/**
+ * How long a managed `opencode serve` gets to exit after SIGTERM before it is
+ * killed (BOFF-36977).
+ */
+export const SERVER_KILL_GRACE_MS = 1500;
+
+/** The parts of a spawned server process that stopping it needs. */
+interface ServerProcess {
+  pid?: number;
+  exitCode: number | null;
+  kill: (signal?: NodeJS.Signals | number) => void;
+  exited?: Promise<unknown>;
+}
+
+/**
+ * Managed servers that may still be running, so that they are killed when the
+ * agent process exits even if no plugin shutdown ran (BOFF-36977).
+ */
+const liveServers = new Set<ServerProcess>();
+let exitHookInstalled = false;
+
+/**
+ * Send `signal` to a managed server. On POSIX the server runs in its own
+ * process group (it is spawned detached), so the whole group gets the signal:
+ * `opencode serve` can run children (a language server, git), and OpenCode
+ * launchers may start the real binary as a child. Falls back to the process
+ * itself when the group cannot be signalled.
+ */
+function signalServer(proc: ServerProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && typeof proc.pid === "number") {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      /* no such group (already gone, or not detached): try the process */
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    /* best effort */
+  }
+}
+
+function installExitHook(): void {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  // `exit` handlers must be synchronous: SIGKILL cannot be ignored, so
+  // nothing the agent started outlives it, whatever path it exits by.
+  process.on("exit", () => {
+    for (const proc of liveServers) {
+      if (proc.exitCode === null) signalServer(proc, "SIGKILL");
+    }
+    liveServers.clear();
+  });
+}
+
+/**
+ * Stop a managed server: SIGTERM, then SIGKILL after `graceMs` if it is still
+ * running. `opencode serve` has been seen to ignore SIGTERM, and was then left
+ * running on its port (parent pid 1) after `vibe stop` (BOFF-36977).
+ */
+export function stopServerProcess(
+  proc: ServerProcess,
+  graceMs: number = SERVER_KILL_GRACE_MS,
+): void {
+  if (proc.exitCode !== null) {
+    liveServers.delete(proc);
+    return;
+  }
+  signalServer(proc, "SIGTERM");
+  const timer = setTimeout(() => {
+    if (proc.exitCode === null) signalServer(proc, "SIGKILL");
+    liveServers.delete(proc);
+  }, graceMs);
+  // The timer alone never keeps the agent alive; the exit hook covers an
+  // agent that exits before it fires.
+  (timer as { unref?: () => void }).unref?.();
+  void Promise.resolve(proc.exited)
+    .catch(() => {})
+    .then(() => {
+      if (proc.exitCode !== null) {
+        clearTimeout(timer);
+        liveServers.delete(proc);
+      }
+    });
+}
+
 export interface OpenCodeServerManagerOptions {
   spawnFn?: typeof Bun.spawn;
   healthCheckFn?: (baseUrl: string) => Promise<boolean>;
@@ -1233,24 +1321,21 @@ export class OpenCodeServerManager {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
+      // Its own process group, so stopping it also stops what it started
+      // (BOFF-36977). On Windows a detached process would get no console.
+      ...(process.platform === "win32" ? {} : { detached: true }),
     });
     this.proc = proc;
+    liveServers.add(proc);
+    installExitHook();
     for (let i = 0; i < this.maxHealthAttempts; i += 1) {
       if (this.shutdownGeneration !== generation) {
-        try {
-          proc.kill();
-        } catch {
-          /* best effort */
-        }
+        stopServerProcess(proc);
         throw new Error("OpenCode server manager was shut down");
       }
       if (await this.healthCheckFn(baseUrl)) {
         if (this.shutdownGeneration !== generation) {
-          try {
-            proc.kill();
-          } catch {
-            /* best effort */
-          }
+          stopServerProcess(proc);
           throw new Error("OpenCode server manager was shut down");
         }
         this.baseUrl = baseUrl;
@@ -1267,11 +1352,7 @@ export class OpenCodeServerManager {
 
   shutdown(): void {
     this.shutdownGeneration += 1;
-    try {
-      this.proc?.kill();
-    } catch {
-      /* best effort */
-    }
+    if (this.proc) stopServerProcess(this.proc);
     this.proc = null;
     this.baseUrl = null;
     this.runningEnvFingerprint = null;
