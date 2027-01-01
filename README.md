@@ -30,38 +30,65 @@ says how to fix it. When `OPENCODE_URL` points at an OpenCode server on another
 machine or in a container, the folder only has to exist on that server, which
 checks it itself.
 
+A streamed reply is read from the server's event stream (`GET /event`) while
+OpenCode writes it, so the chat shows the text as it grows. The pieces add up
+to the reply that is saved. When a reply has tool steps, the text OpenCode
+wrote before each tool call stays in the reply, separated by a blank line. If
+the event stream cannot be opened, the reply arrives in one piece.
+
+Cancel stops the reply at once: no more text is shown or saved, and the
+provider asks OpenCode to stop the run (`POST /session/{id}/abort`).
+
 ## Permission modes
 
 The mode chosen for a session in the web app decides what OpenCode may do
 without asking:
 
-| Mode                   | File edits | Shell commands |
-| ---------------------- | ---------- | -------------- |
-| Plan (read-only)       | refused    | refused        |
-| Accept edits (default) | allowed    | refused        |
-| Full Auto              | allowed    | allowed        |
+| Mode                   | File edits | Shell commands           |
+| ---------------------- | ---------- | ------------------------ |
+| Plan (read-only)       | refused    | refused                  |
+| Accept edits (default) | allowed    | only after your approval |
+| Full Auto              | allowed    | allowed                  |
 
-In Accept edits a shell command the model wants (for example `git commit` or
-a test run) is refused at once and the model is told, so the reply ends with
-what it would have run. Choose Full Auto for a session that should run
-commands. Shell commands are never left waiting for an approval: agent AI
-sessions have no per-command approval yet, and an unanswered request used to
-keep the turn on "Thinking..." forever.
+In Accept edits OpenCode asks before it runs a shell command (for example
+`git commit` or a test run). The provider answers every such question, so a
+reply never waits without an end:
+
+- When the agent is connected to a workspace, the question appears in the
+  session as an approval card with the command. Approve it once, approve it
+  for the rest of the session, or deny it (with a reason, if you like).
+  OpenCode then runs the command or is told that it may not.
+- Without an answer within three minutes the command is refused.
+- When the agent cannot ask you (it is not connected to a workspace, or the
+  workspace does not take approvals for AI sessions yet), the command is
+  refused at once.
+
+A refused command does not end the reply: OpenCode is told why and goes on,
+and the reply ends with a note that names the command and what to do (run it
+yourself, or use Full Auto for sessions that should run commands).
 
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm
-package named `opencode` is something else). `vibe ai install opencode`, or
-Plugins > OpenCode > Prerequisites in the web app, installs it with
-`bun add -g --trust opencode-ai@1`, falling back to npm (into `~/.npm-global`
-when the global npm folder is not writable). The CLI is found on PATH or in
-`~/.bun/bin` without restarting the agent.
+package named `opencode` is something else) through the OpenCode 1.x server
+API. `vibe ai install opencode`, or Plugins > OpenCode > Prerequisites in the
+web app, installs the newest `opencode-ai@1` into the provider's own folder
+`~/.boff/vibecontrols/tools/opencode-1` with `bun add --trust`, falling back
+to `npm install --prefix`. That copy is used only by the provider and does
+not replace or shadow an `opencode` of your own. The CLI is found on PATH,
+in `~/.bun/bin` or in that folder without restarting the agent.
 
+- OpenCode 2 (what the official installer at opencode.ai sets up since late 2026) has a new server API that its own description calls experimental,
+  with other routes, a password on every request and other events. The
+  provider keeps to 1.x: with an OpenCode 2 on PATH it uses its own 1.x copy
+  next to it and leaves yours alone; with OpenCode 2 alone it says so and
+  offers the side-by-side install.
 - OpenCode 1.x and 2.x configs differ: the provider sends the v1 `permission`
   rules to 1.x (which refuses the v2 `permissions` array) and both to 2.x.
-  The OpenCode 2 server asks for a password, which this provider does not
-  send yet, so installs are pinned to `opencode-ai@1`. An installed 2.x CLI
-  is shown as not ready, and the prereq install replaces it with 1.x.
+- A replaced `opencode` binary is noticed at the next check, also when the
+  new one keeps the path and the modification time (npm packages ship one
+  fixed timestamp); loading the plugin again also checks afresh. An
+  `opencode` link whose target is gone is skipped and named with the fix.
 - Without a model chosen in the session (empty or `default`), the provider
   sends the default model the list marks (its free models work without an
   account), so a session never starts on an image model.

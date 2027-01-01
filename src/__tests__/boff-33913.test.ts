@@ -55,7 +55,8 @@ describe("OpenCode config per CLI major version (BOFF-33913)", () => {
 
   it("reads the CLI major version", async () => {
     expect(await opencodeCliMajor(host("1.19.6"))).toBe(1);
-    expect(await opencodeCliMajor(host("opencode v2.3.2"))).toBe(2);
+    // OpenCode 2 is not run by the provider (BOFF-36871): no major to use.
+    expect(await opencodeCliMajor(host("opencode v2.3.2"))).toBeNull();
     expect(await opencodeCliMajor(host(null))).toBeNull();
     expect(await opencodeCliMajor(host("garbage"))).toBeNull();
   });
@@ -90,8 +91,9 @@ describe("OpenCode readiness, default model and installer", () => {
   it("shows an OpenCode 2 install as not ready, with the 1.x install step", async () => {
     const v2 = await opencodeReadiness(host("2.0.1"));
     expect(v2).toMatchObject({ installed: true, ready: false });
-    expect(v2.message).toContain("1.x only");
-    expect(v2.nextStep).toContain("opencode-ai@1");
+    expect(v2.message).toContain("works with OpenCode 1.x");
+    expect(v2.nextStep).toContain("vibe ai install opencode");
+    expect(v2.nextStep).toContain("stays as it is");
   });
 
   it("reports the model OpenCode used when none was chosen", () => {
@@ -141,7 +143,7 @@ describe("OpenCode readiness, default model and installer", () => {
       )
     ).json()) as { ok: boolean; errors: Array<{ message: string }> };
     expect(body.ok).toBe(false);
-    expect(body.errors[0]?.message).toContain("still not found");
+    expect(body.errors[0]?.message).toContain("still does not run");
 
     const failing = createPrereqsRoutes(
       () => ({ ok: false, message: "Neither bun nor npm", manual: "" }),

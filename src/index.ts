@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { Elysia } from "elysia";
 import {
+  OpenCodeTurnText,
+  SseParser,
+  TrimmedTextForwarder,
+} from "./event-stream.js";
+import {
   catalogToModelInfos,
   describePromptFailure,
   FORWARDED_KEY_NAMES,
@@ -23,15 +28,23 @@ import {
   type OpenCodeProvidersResponse,
 } from "./models.js";
 import {
-  cliVersion,
   hostEnv,
-  installNpmCli,
-  parseVersion,
   prereqInstallResult,
   resolveCli,
   type InstallOutcome,
   type VendorCliEnv,
 } from "./vendor-cli.js";
+import {
+  findOpenCode,
+  forgetOpenCodeLookup,
+  installManagedOpenCode,
+  managedOpenCodeBinary,
+  newerOpenCode,
+  OPENCODE_NPM_SPEC,
+  selectedOpenCodeBinary,
+  SUPPORTED_OPENCODE_MAJOR,
+  type OpenCodeLookup,
+} from "./opencode-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -220,12 +233,23 @@ interface AIAgentProvider {
 
 // ── Adapter Interface ───────────────────────────────────────────────────
 
+/** Per-call options of an adapter prompt. */
+export interface PromptCallOptions {
+  /**
+   * Aborted when the person cancels the request or the session ends: the
+   * call stops OpenCode's run, forwards no more text and rejects with
+   * "Request cancelled" (BOFF-36870).
+   */
+  signal?: AbortSignal;
+}
+
 interface ProviderAdapter {
   sendPrompt(
     prompt: string,
     model: string,
     config: AISessionConfig,
     remoteSessionId?: string,
+    options?: PromptCallOptions,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -239,6 +263,7 @@ interface ProviderAdapter {
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
     remoteSessionId?: string,
+    options?: PromptCallOptions,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -270,12 +295,28 @@ function platformExeName(base: string): string {
 }
 
 /**
- * Resolved on every use, not once at load: a CLI installed by
- * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
- * agent's PATH) is found without a restart (BOFF-33913).
+ * The OpenCode the last lookup chose (a supported copy, see findOpenCode),
+ * else the first on PATH. Resolved on every use, not once at load: a CLI
+ * installed by `/prereqs/install` is found without a restart (BOFF-33913).
  */
 function cliBin(): string {
-  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
+  return (
+    selectedOpenCodeBinary() ??
+    managedOpenCodeBinary() ??
+    resolveCli(CLI_COMMAND) ??
+    platformExeName(CLI_COMMAND)
+  );
+}
+
+/**
+ * The binary for `vibe ai run`, which needs an answer at once: the copy the
+ * last lookup chose, else the provider's own install (always a supported
+ * major, and not on PATH), else whatever `opencode` PATH finds. Right after
+ * a plugin (re)load no lookup has run yet, so the own install must not be
+ * skipped for an OpenCode 2 that comes first on PATH (BOFF-36871).
+ */
+export function launchBinary(host: VendorCliEnv = hostEnv()): string {
+  return selectedOpenCodeBinary() ?? managedOpenCodeBinary(host) ?? CLI_COMMAND;
 }
 
 const DISPLAY_NAME = "OpenCode";
@@ -289,15 +330,26 @@ const DEFAULT_MODEL_LABEL = "opencode-default";
 const DEFAULT_PORT = 3100;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
-/** The npm package of the OpenCode CLI (`opencode` on npm is another package). */
-const CLI_NPM_PACKAGE = "opencode-ai";
 /**
- * The OpenCode major this provider supports. OpenCode 2 protects its server
- * with a password the provider does not send yet, so installs are pinned to
- * 1.x instead of whatever `latest` is.
+ * The OpenCode major this provider supports (see opencode-cli.ts): OpenCode 2
+ * has a new, still experimental server API, so the provider installs and
+ * uses 1.x next to it (BOFF-36871).
  */
-export const SUPPORTED_OPENCODE_MAJOR = 1;
-const CLI_NPM_SPEC = `${CLI_NPM_PACKAGE}@${SUPPORTED_OPENCODE_MAJOR}`;
+export { SUPPORTED_OPENCODE_MAJOR };
+const CLI_NPM_SPEC = OPENCODE_NPM_SPEC;
+
+/** How long the event stream may take to open before a reply is sent. */
+const EVENT_STREAM_OPEN_TIMEOUT_MS = 5_000;
+/** How long the server may take to confirm that it stopped a run. */
+const REMOTE_ABORT_TIMEOUT_MS = 5_000;
+
+/**
+ * The error of a cancelled request, the same text the other providers use
+ * (BOFF-36870).
+ */
+function requestCancelled(): Error {
+  return new Error("Request cancelled");
+}
 
 /** How long a read of OpenCode's model list is reused. */
 const MODEL_CATALOG_TTL_MS = 30_000;
@@ -305,6 +357,7 @@ const MODEL_CATALOG_TTL_MS = 30_000;
 /** The OpenCode server message response: `{ info: {...}, parts: [...] }`. */
 interface OpenCodeMessageResponse {
   info?: {
+    id?: string;
     modelID?: string;
     tokens?: { input?: number; output?: number };
     /** Set when the model call failed (expired key, no provider, ...). */
@@ -331,18 +384,13 @@ export function reportedModel(
 }
 
 /**
- * Major version of the installed OpenCode CLI. `cliVersion` caches the
- * answer per binary, so this is cheap on every managed-server config check.
+ * Major version of the OpenCode the provider runs. Version checks are cached
+ * per binary until it changes, so this is cheap on every config check.
  */
 export async function opencodeCliMajor(
   host: VendorCliEnv = hostEnv(),
 ): Promise<number | null> {
-  // The first run on a fresh machine can take several seconds (OpenCode
-  // migrates its data dir), so allow 30 s.
-  const parsed = parseVersion(
-    await cliVersion(CLI_COMMAND, host, ["--version"], 30_000),
-  );
-  return parsed ? parsed[0] : null;
+  return (await findOpenCode(host)).selected?.major ?? null;
 }
 
 /**
@@ -448,26 +496,23 @@ export function buildPermissionEnv(
     };
   }
 
-  // acceptEdits (default): allow file edits, refuse shell commands.
+  // acceptEdits (default): allow file edits, ask before shell commands.
   //
-  // Shell commands are refused rather than set to "ask" (BOFF-36881):
-  // nothing answers OpenCode's permission requests (this provider does not
-  // relay them and agent AI sessions have no per-command approval), so an
-  // "ask" rule made OpenCode wait forever and the turn never ended. A refusal
-  // reaches the model at once, the model reports it, and the turn finishes,
-  // which is how the Claude provider behaves in `--permission-mode
-  // acceptEdits`. Full Auto is the mode that runs commands.
+  // OpenCode waits for an answer to every "ask" (BOFF-36881). The provider
+  // answers each one (see PermissionRelay): it asks the person through the
+  // workspace's command approvals and refuses the command when nobody can
+  // answer, so a turn never waits without an end.
   const v1Perm = {
     edit: "allow",
     write: "allow",
     patch: "allow",
-    bash: "deny",
+    bash: "ask",
   };
   const v2Perms = [
     { action: "edit", resource: "*", effect: "allow" },
     { action: "write", resource: "*", effect: "allow" },
     { action: "patch", resource: "*", effect: "allow" },
-    { action: "bash", resource: "*", effect: "deny" },
+    { action: "bash", resource: "*", effect: "ask" },
   ];
   return {
     OPENCODE_PERMISSION: JSON.stringify(v1Perm),
@@ -692,6 +737,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     model: string,
     config: AISessionConfig,
     remoteSessionId?: string,
+    options: PromptCallOptions = {},
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -703,10 +749,84 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     if (!sessionId) {
       throw new Error("Remote session ID is required for SDK mode");
     }
+    const { signal } = options;
+    if (signal?.aborted) throw requestCancelled();
 
     const effectiveMode = normalizePermissionMode(config.permissionMode);
     const directory = resolveSessionDirectory(config.workingDirectory);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
+    if (signal?.aborted) throw requestCancelled();
+    // A cancel must stop OpenCode's run as well, not only this request:
+    // OpenCode keeps writing a reply whose request was closed (BOFF-36870).
+    let stopping: Promise<void> | null = null;
+    const stopRemote = (): void => {
+      stopping = this.abortRemoteSession(baseUrl, sessionId, directory);
+    };
+    signal?.addEventListener("abort", stopRemote, { once: true });
+    try {
+      const result = await this.postMessage(
+        baseUrl,
+        sessionId,
+        directory,
+        prompt,
+        model,
+        effectiveMode,
+        signal,
+      );
+      if (signal?.aborted) throw requestCancelled();
+      return result;
+    } catch (err) {
+      if (!signal?.aborted) throw err;
+      // Report the cancel once OpenCode confirmed the stop (or gave up), so
+      // the next prompt does not find the old run still writing.
+      await stopping;
+      throw requestCancelled();
+    } finally {
+      signal?.removeEventListener("abort", stopRemote);
+    }
+  }
+
+  /**
+   * Ask the OpenCode server to stop the session's run (`POST
+   * /session/{id}/abort`). Best effort: the request is already cancelled on
+   * our side, so a failure here changes nothing for the person.
+   */
+  private async abortRemoteSession(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+  ): Promise<void> {
+    try {
+      await fetch(
+        withSessionDirectory(
+          `${baseUrl}/session/${sessionId}/abort`,
+          directory,
+        ),
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(REMOTE_ABORT_TIMEOUT_MS),
+        },
+      );
+    } catch {
+      // Best effort, see above.
+    }
+  }
+
+  private async postMessage(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+    prompt: string,
+    model: string,
+    effectiveMode: PermissionMode,
+    signal: AbortSignal | undefined,
+  ): Promise<{
+    content: string;
+    inputTokens: number;
+    outputTokens: number;
+    remoteSessionId?: string;
+    metadata?: Record<string, unknown>;
+  }> {
     const permPayload = buildMessagePermissionPayload(effectiveMode);
     let requestedModel = normalizeRequestedModel(model);
     if (!requestedModel) {
@@ -733,6 +853,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
             : {}),
           ...permPayload,
         }),
+        ...(signal ? { signal } : {}),
       },
     );
 
@@ -759,6 +880,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     }
 
     const data = (await res.json()) as OpenCodeMessageResponse;
+    // The run was stopped because the request was cancelled: whatever
+    // OpenCode answered is not the reply (BOFF-36870).
+    if (signal?.aborted) throw requestCancelled();
     const content = extractMessageText(data);
     const failure = messageError(data);
     if (failure && !content) throw new Error(failure);
@@ -776,6 +900,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
         mode: "sdk",
         provider: PROVIDER_NAME,
         model: data.info?.modelID,
+        ...(data.info?.id ? { messageId: data.info.id } : {}),
       },
     };
   }
@@ -786,6 +911,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
     remoteSessionId?: string,
+    options: PromptCallOptions = {},
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -793,17 +919,118 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     remoteSessionId?: string;
     metadata?: Record<string, unknown>;
   }> {
-    // The OpenCode message endpoint runs to completion server-side; emit the
-    // final assistant text as a single chunk so the streaming contract holds.
-    const result = await this.sendPrompt(
-      prompt,
-      model,
-      config,
-      remoteSessionId,
+    const { signal } = options;
+    if (signal?.aborted) throw requestCancelled();
+    // The message endpoint answers only when the reply is complete, so the
+    // text is read from the server's event stream while it runs
+    // (BOFF-36870). Without the event stream the reply arrives in one piece,
+    // as before.
+    const sessionId = remoteSessionId;
+    const directory = resolveSessionDirectory(config.workingDirectory);
+    const forwarder = new TrimmedTextForwarder((piece) =>
+      onChunk({ type: "text", content: piece }),
     );
-    if (result.content) onChunk({ type: "text", content: result.content });
+    let live: OpenCodeTurnText | null = null;
+    let events: { close: () => void } | null = null;
+    // After a cancel no text is forwarded, also none already on its way.
+    const closeEvents = (): void => {
+      const open = events;
+      events = null;
+      open?.close();
+    };
+    signal?.addEventListener("abort", closeEvents, { once: true });
+    let result: Awaited<ReturnType<OpenCodeSdkAdapter["sendPrompt"]>>;
+    try {
+      if (sessionId) {
+        const turn = new OpenCodeTurnText(sessionId, (piece) => {
+          if (events && !signal?.aborted) forwarder.push(piece);
+        });
+        events = await this.openEventStream(
+          await this.resolveBaseUrl(
+            normalizePermissionMode(config.permissionMode),
+          ),
+          directory,
+          (json) => turn.handle(json),
+        );
+        if (events) live = turn;
+        if (signal?.aborted) throw requestCancelled();
+      }
+      result = await this.sendPrompt(
+        prompt,
+        model,
+        config,
+        remoteSessionId,
+        options,
+      );
+    } finally {
+      // Late events after the answer are not shown; the answer below is.
+      signal?.removeEventListener("abort", closeEvents);
+      closeEvents();
+    }
+    if (signal?.aborted) throw requestCancelled();
+    const messageId = result.metadata?.["messageId"];
+    const content = live
+      ? live.replyText(
+          typeof messageId === "string" ? messageId : undefined,
+          result.content,
+        )
+      : result.content;
+    // Sends what the reply has beyond the streamed text, so the pieces add
+    // up to the reply that is returned and saved.
+    forwarder.finish(content);
     onChunk({ type: "done", content: "" });
-    return result;
+    return {
+      ...result,
+      content,
+      outputTokens:
+        content === result.content
+          ? result.outputTokens
+          : Math.max(result.outputTokens, Math.ceil(content.length / 4)),
+    };
+  }
+
+  /**
+   * Subscribe to the server's event stream and pass each event's JSON on.
+   * Resolves once the stream is open (so no early text is missed), or null
+   * when it cannot be opened within a few seconds.
+   */
+  private async openEventStream(
+    baseUrl: string,
+    directory: string | undefined,
+    onEvent: (json: string) => void,
+  ): Promise<{ close: () => void } | null> {
+    const controller = new AbortController();
+    const close = (): void => controller.abort();
+    const opened = setTimeout(close, EVENT_STREAM_OPEN_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(withSessionDirectory(`${baseUrl}/event`, directory), {
+        headers: { Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+    } catch {
+      clearTimeout(opened);
+      return null;
+    }
+    clearTimeout(opened);
+    if (!res.ok || !res.body) {
+      close();
+      return null;
+    }
+    const parser = new SseParser();
+    const reader = res.body.getReader();
+    void (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          for (const json of parser.push(value)) onEvent(json);
+        }
+      } catch {
+        // Closed by us, or the stream broke: the final answer still comes.
+      }
+    })();
+    return { close };
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
@@ -1203,10 +1430,29 @@ class OpenCodeProvider implements AIAgentProvider {
     this.server = serverManager ?? new OpenCodeServerManager();
   }
 
+  /**
+   * Before a managed server is started: the installed OpenCode copies hold
+   * one the provider supports. An OpenCode 2 alone (or a dead link) would
+   * start a server that never answers this provider, so the reason and the
+   * next step are reported instead (BOFF-36871). A server named by
+   * OPENCODE_URL is not checked here; it answers for itself.
+   */
+  private async ensureUsableOpenCode(): Promise<void> {
+    if (process.env["OPENCODE_URL"]?.trim()) return;
+    const lookup = await findOpenCode();
+    if (lookup.selected) return;
+    if (!newerOpenCode(lookup) && !lookup.dangling.length) return;
+    const state = readinessFromLookup(lookup);
+    throw new Error(
+      state.nextStep ? `${state.message} ${state.nextStep}` : state.message,
+    );
+  }
+
   /** Resolve the OpenCode server base URL, starting a managed server if needed. */
   private async resolveServerBaseUrl(
     permissionMode?: PermissionMode,
   ): Promise<string> {
+    await this.ensureUsableOpenCode();
     return this.server.ensure(
       () => this.resolveCliEnv(permissionMode),
       (level, msg) => this.log(level, msg),
@@ -1218,6 +1464,7 @@ class OpenCodeProvider implements AIAgentProvider {
    * running managed server whatever its mode (BOFF-35901).
    */
   private async resolveReadServerBaseUrl(): Promise<string> {
+    await this.ensureUsableOpenCode();
     return this.server.ensureAnyMode(
       () => this.resolveCliEnv(),
       (level, msg) => this.log(level, msg),
@@ -1513,6 +1760,9 @@ class OpenCodeProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
+    // Cancel and session end stop this request too (BOFF-36870).
+    const controller = new AbortController();
+    session.abortController = controller;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1527,6 +1777,7 @@ class OpenCodeProvider implements AIAgentProvider {
         model,
         session.config,
         remoteId,
+        { signal: controller.signal },
       );
       const durationMs = Date.now() - startTime;
 
@@ -1542,6 +1793,7 @@ class OpenCodeProvider implements AIAgentProvider {
         usedModel,
       );
       session.status = "active";
+      this.releaseAbortController(session, controller);
       session.updatedAt = new Date().toISOString();
 
       return {
@@ -1553,10 +1805,32 @@ class OpenCodeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, controller);
       throw err;
     }
+  }
+
+  /** Forget the request's controller unless a newer request replaced it. */
+  private releaseAbortController(
+    session: ManagedSession,
+    controller: AbortController,
+  ): void {
+    if (session.abortController === controller) session.abortController = null;
+  }
+
+  /**
+   * A failed request leaves the session in error, a cancelled one leaves it
+   * ready for the next prompt (cancelRequest already set it active).
+   */
+  private settleFailedRequest(
+    session: ManagedSession,
+    controller: AbortController,
+  ): void {
+    this.releaseAbortController(session, controller);
+    if (session.status !== "terminated") {
+      session.status = controller.signal.aborted ? "active" : "error";
+    }
+    session.updatedAt = new Date().toISOString();
   }
 
   async streamPrompt(
@@ -1571,7 +1845,8 @@ class OpenCodeProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
-    session.abortController = new AbortController();
+    const controller = new AbortController();
+    session.abortController = controller;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1587,6 +1862,7 @@ class OpenCodeProvider implements AIAgentProvider {
         session.config,
         onChunk ?? (() => {}),
         remoteId,
+        { signal: controller.signal },
       );
       const durationMs = Date.now() - startTime;
 
@@ -1602,7 +1878,7 @@ class OpenCodeProvider implements AIAgentProvider {
         usedModel,
       );
       session.status = "active";
-      session.abortController = null;
+      this.releaseAbortController(session, controller);
       session.updatedAt = new Date().toISOString();
 
       return {
@@ -1614,9 +1890,7 @@ class OpenCodeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.abortController = null;
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, controller);
       throw err;
     }
   }
@@ -1721,7 +1995,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const url = process.env["OPENCODE_URL"]?.trim();
     if (port) env["OPENCODE_PORT"] = port;
     if (url) env["OPENCODE_URL"] = url;
-    return { binary: CLI_COMMAND, env };
+    return { binary: launchBinary(), env };
   }
 
   async sdkOneShot(opts: {
@@ -1875,72 +2149,96 @@ class OpenCodeProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-/**
- * Version of the installed CLI when it is a supported (1.x) release, so a
- * 2.x install counts as missing and the prereq install replaces it.
- */
+/** Version of the OpenCode the provider can run, or null when none. */
 async function getSupportedCliVersion(): Promise<string | null> {
-  const version = await cliVersion(CLI_COMMAND);
-  const parsed = parseVersion(version);
-  return parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR ? null : version;
+  return (await findOpenCode()).selected?.version ?? null;
 }
 
 const INSTALL_HINT = `bun add -g --trust ${CLI_NPM_SPEC}   (or: npm install -g ${CLI_NPM_SPEC})`;
+const INSTALL_STEP =
+  "Run `vibe ai install opencode` (or Plugins > OpenCode > Prerequisites > Install)";
 
-/**
- * Install/readiness state for the provider picker and `vibe ai list`.
- * OpenCode answers on its free default models without any account, so an
- * installed CLI is ready. Does not start the managed server.
- */
-export async function opencodeReadiness(
-  host: VendorCliEnv = hostEnv(),
-): Promise<{
+export interface OpenCodeReadiness {
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-}> {
-  const bin = resolveCli(CLI_COMMAND, host);
-  if (!bin) {
+}
+
+/** A version line without the program name: "opencode v2.7.0" -> "2.7.0". */
+function shortVersion(version: string): string {
+  return version.replace(/^opencode\s+/i, "").replace(/^v(?=\d)/, "");
+}
+
+/** Readiness from a lookup of the installed OpenCode copies. */
+export function readinessFromLookup(lookup: OpenCodeLookup): OpenCodeReadiness {
+  const newer = newerOpenCode(lookup);
+  const selected = lookup.selected;
+  if (selected) {
+    const version = selected.version ?? "installed";
     return {
-      installed: false,
-      ready: false,
-      message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
-      nextStep: `Run \`vibe ai install opencode\` (or Plugins > OpenCode > Prerequisites). By hand: ${INSTALL_HINT}`,
+      installed: true,
+      ready: true,
+      version,
+      message: newer
+        ? `${DISPLAY_NAME} ${shortVersion(version)} (used by VibeControls; your OpenCode ${newer.major}.x at ${newer.bin} is not changed)`
+        : `${DISPLAY_NAME} ${shortVersion(version)}`,
     };
   }
-  const version = await cliVersion(CLI_COMMAND, host);
-  if (!version) {
+  if (newer) {
     return {
       installed: true,
       ready: false,
-      message: `${DISPLAY_NAME} CLI is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      version: newer.version ?? undefined,
+      message: `${DISPLAY_NAME} ${shortVersion(newer.version ?? `${newer.major}`)} is installed at ${newer.bin}, but this provider works with OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x: OpenCode ${newer.major} has a new server interface that is still experimental.`,
+      nextStep: `${INSTALL_STEP} to add OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x for VibeControls only; your OpenCode ${newer.major} stays as it is. Then press Check again.`,
+    };
+  }
+  const broken = lookup.unusable[0];
+  if (broken) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI is installed at ${broken.bin} but \`${CLI_COMMAND} --version\` failed.`,
       nextStep: `Reinstall it with \`vibe ai install opencode\` (by hand: ${INSTALL_HINT}), then press Check again.`,
     };
   }
-  const parsed = parseVersion(version);
-  if (parsed && parsed[0] > SUPPORTED_OPENCODE_MAJOR) {
+  const dangling = lookup.dangling[0];
+  if (dangling) {
     return {
-      installed: true,
+      installed: false,
       ready: false,
-      version,
-      message: `${DISPLAY_NAME} ${version} is installed, but this provider supports OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x only (OpenCode 2 asks for a server password it does not send yet).`,
-      nextStep: `Install OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x: ${INSTALL_HINT}. Then press Check again.`,
+      message: `The ${CLI_COMMAND} command at ${dangling} points to a file that no longer exists (left behind when another installer replaced OpenCode).`,
+      nextStep: `Remove that link (\`rm ${dangling}\`), then ${INSTALL_STEP.charAt(0).toLowerCase()}${INSTALL_STEP.slice(1)}. Then press Check again.`,
     };
   }
   return {
-    installed: true,
-    ready: true,
-    version,
-    message: `${DISPLAY_NAME} ${version}`,
+    installed: false,
+    ready: false,
+    message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
+    nextStep: `${INSTALL_STEP}. By hand: ${INSTALL_HINT}`,
   };
 }
 
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`.
+ * OpenCode answers on its free default models without any account, so an
+ * installed, supported CLI is ready. Does not start the managed server.
+ * A replaced binary is noticed at the next check, also when it keeps the
+ * path and the modification time (BOFF-36871).
+ */
+export async function opencodeReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<OpenCodeReadiness> {
+  return readinessFromLookup(await findOpenCode(host));
+}
+
 export function createPrereqsRoutes(
+  // Into the provider's own folder, next to any OpenCode the user installed
+  // (BOFF-36871).
   install: () => InstallOutcome | Promise<InstallOutcome> = () =>
-    // The trust list names the package; the spec carries the pinned major.
-    installNpmCli(CLI_NPM_SPEC, { trust: [CLI_NPM_PACKAGE] }),
+    installManagedOpenCode(),
   version: () =>
     string | null | Promise<string | null> = getSupportedCliVersion,
 ) {
@@ -1968,8 +2266,8 @@ export function createPrereqsRoutes(
       if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
-          message: `${outcome.message} finished, but the opencode command is still not found.`,
-          manual: `add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with \`vibe restart\``,
+          message: `${outcome.message} finished, but OpenCode ${SUPPORTED_OPENCODE_MAJOR}.x still does not run.`,
+          manual: INSTALL_HINT,
         });
       }
       return prereqInstallResult(CLI_COMMAND, {
@@ -2002,6 +2300,8 @@ type OpenCodeVibePlugin = VibePlugin & {
 };
 
 export const createPlugin = (ctx: ProfileContext): OpenCodeVibePlugin => {
+  // A loaded or reloaded plugin checks the installed OpenCode afresh.
+  forgetOpenCodeLookup();
   const provider = new OpenCodeProvider(ctx);
 
   const lifecycle = createLifecycleHooks({

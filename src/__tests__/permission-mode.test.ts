@@ -5,8 +5,7 @@
  *  - `plan` mode restricts OpenCode to read-only via BOTH server env
  *    (`OPENCODE_PERMISSION` + `OPENCODE_CONFIG_CONTENT`) AND per-message
  *    `agent: "plan"` + `tools: { write: false, edit: false, patch: false, bash: false }`.
- *  - `acceptEdits` allows edits and refuses bash, never "ask" (`agent: "build"`,
- *    BOFF-36881: nothing answers an OpenCode permission request).
+ *  - `acceptEdits` allows edits and asks before bash (`agent: "build"`).
  *  - `fullAuto` allows all actions (`agent: "build"`).
  *  - Unsupported permissionMode values throw (never silently downgrade `plan`).
  *  - Switching permissionMode changes env fingerprint (restarting managed server)
@@ -106,7 +105,7 @@ describe("BOFF-25846: OpenCode permissionMode enforcement", () => {
       edit: "allow",
       write: "allow",
       patch: "allow",
-      bash: "deny",
+      bash: "ask",
     });
     expect(JSON.parse(fullAutoEnv["OPENCODE_PERMISSION"]!)).toEqual({
       "*": "allow",
@@ -122,47 +121,6 @@ describe("BOFF-25846: OpenCode permissionMode enforcement", () => {
     expect(buildMessagePermissionPayload("fullAuto")).toEqual({
       agent: "build",
     });
-  });
-
-  it("never leaves a permission rule on ask, in any mode or OpenCode version (BOFF-36881)", () => {
-    for (const mode of SUPPORTED_PERMISSION_MODES) {
-      for (const cliMajor of [1, 2, null]) {
-        const env = buildPermissionEnv(mode, cliMajor);
-        expect(env["OPENCODE_PERMISSION"]).not.toContain('"ask"');
-        expect(env["OPENCODE_CONFIG_CONTENT"]).not.toContain('"ask"');
-      }
-    }
-  });
-
-  it("refuses shell commands in acceptEdits for OpenCode 1.x and 2.x rules (BOFF-36881)", () => {
-    const v1 = JSON.parse(
-      buildPermissionEnv("acceptEdits", 1)["OPENCODE_CONFIG_CONTENT"]!,
-    ) as { permission: Record<string, string>; permissions?: unknown };
-    expect(v1.permission).toEqual({
-      edit: "allow",
-      write: "allow",
-      patch: "allow",
-      bash: "deny",
-    });
-    expect(v1.permissions).toBeUndefined();
-
-    const v2 = JSON.parse(
-      buildPermissionEnv("acceptEdits", 2)["OPENCODE_CONFIG_CONTENT"]!,
-    ) as {
-      permission: Record<string, string>;
-      permissions: Array<{ action: string; resource: string; effect: string }>;
-    };
-    expect(v2.permission.bash).toBe("deny");
-    expect(v2.permissions).toContainEqual({
-      action: "bash",
-      resource: "*",
-      effect: "deny",
-    });
-    expect(
-      v2.permissions
-        .filter((p) => p.action !== "bash")
-        .every((p) => p.effect === "allow"),
-    ).toBe(true);
   });
 
   it("rejects unsupported permissionMode values cleanly", async () => {

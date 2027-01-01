@@ -217,7 +217,7 @@ describe("cliVersion cache", () => {
         runs += 1;
         return { exitCode: 0, stdout: `tool ${runs}.0.0`, stderr: "" };
       },
-      { mtimeMs: () => mtime },
+      { fileStamp: () => String(mtime) },
     );
     const [a, b] = await Promise.all([
       cliVersion("tool", host),
@@ -242,7 +242,7 @@ describe("cliVersion cache", () => {
         runs += 1;
         return { exitCode: 1, stdout: "", stderr: "broken" };
       },
-      { mtimeMs: () => 5 },
+      { fileStamp: () => "5" },
     );
     expect(await cliVersion("tool", host)).toBeNull();
     expect(await cliVersion("tool", host)).toBeNull();
@@ -311,8 +311,14 @@ describe("host defaults", () => {
     expect(host.run).toBe(defaultRunner);
     expect(host.readText?.("/nonexistent/definitely-not-33913")).toBeNull();
     expect(host.readText?.(import.meta.path)).toContain("host defaults");
-    expect(host.mtimeMs?.("/nonexistent/definitely-not-33913")).toBeNull();
-    expect(host.mtimeMs?.(import.meta.path)).toBeGreaterThan(0);
+    expect(host.fileStamp?.("/nonexistent/definitely-not-33913")).toBeNull();
+    expect(host.fileStamp?.(import.meta.path)).toMatch(
+      /^[\d.]+:[\d.]+:\d+:\d+:\d+$/,
+    );
+    expect(host.isDanglingLink?.(import.meta.path)).toBe(false);
+    expect(host.isDanglingLink?.("/nonexistent/definitely-not-33913")).toBe(
+      false,
+    );
     expect((await defaultRunner(["bun", "--version"])).exitCode).toBe(0);
     const missing = await defaultRunner(["definitely-not-a-binary-33913"]);
     expect(missing.exitCode).toBeNull();
