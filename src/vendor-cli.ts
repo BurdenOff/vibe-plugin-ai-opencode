@@ -16,13 +16,13 @@
  *
  * The plugins run inside the agent process, so nothing here may block its
  * event loop: every command runs through an async runner, and the result of
- * `<cli> --version` is cached per binary (keyed on the file's modification
- * time) so the provider list does not start a process per provider on every
- * open. Lookups take an injectable host so they can be tested without
+ * `<cli> --version` is cached per binary (keyed on the file's identity: its
+ * modification and change times, size and inode) so the provider list does
+ * not start a process per provider on every open. Lookups take an injectable host so they can be tested without
  * touching the machine.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 
@@ -52,10 +52,12 @@ export interface VendorCliEnv {
   /** Path of the running executable (the agent's Bun). */
   execPath: string;
   /**
-   * Modification time of a file, or null when it cannot be read. When set,
-   * `cliVersion` caches its answer per binary until the file changes.
+   * Identity of a file (see `fileStamp`), or null when it cannot be read.
+   * When set, `cliVersion` caches its answer per binary until it changes.
    */
-  mtimeMs?: (path: string) => number | null;
+  fileStamp?: (path: string) => string | null;
+  /** True when the path is a symbolic link whose target does not exist. */
+  isDanglingLink?: (path: string) => boolean;
   /** Text of a small config file, or null when it is missing or unreadable. */
   readText?: (path: string) => string | null;
 }
@@ -159,12 +161,30 @@ export const defaultRunner: Runner = async (cmd, opts = {}) => {
   }
 };
 
-function fileMtimeMs(path: string): number | null {
+/**
+ * Identity of a binary for the version cache: modification and change time,
+ * size, device and inode of the file a path leads to. The modification time
+ * alone is not enough: npm packages ship their files with one fixed
+ * timestamp (1985), so replacing OpenCode 2.7.0 by 1.19.6 in the same place
+ * kept the old answer until the agent restarted (BOFF-36871). Replacing a
+ * file changes its change time and usually its inode and size.
+ */
+export function fileStamp(path: string): string | null {
   try {
-    return statSync(path).mtimeMs;
+    const st = statSync(path);
+    return [st.mtimeMs, st.ctimeMs, st.size, st.dev, st.ino].join(":");
   } catch {
     return null;
   }
+}
+
+function danglingLink(path: string): boolean {
+  try {
+    if (!lstatSync(path).isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  return !existsSync(path);
 }
 
 function readTextFile(path: string): string | null {
@@ -185,7 +205,8 @@ export function hostEnv(): VendorCliEnv {
     exists: existsSync,
     run: defaultRunner,
     execPath: process.execPath,
-    mtimeMs: fileMtimeMs,
+    fileStamp,
+    isDanglingLink: danglingLink,
     readText: readTextFile,
   };
 }
@@ -224,26 +245,58 @@ export function resolveCli(
   command: string,
   host: VendorCliEnv = hostEnv(),
 ): string | null {
+  return resolveCliAll(command, host)[0] ?? null;
+}
+
+/** Every place a CLI could be found, in the order `resolveCli` looks. */
+function cliCandidatePaths(command: string, host: VendorCliEnv): string[] {
   const pathDirs = (host.env.PATH ?? host.env.Path ?? "")
     .split(host.platform === "win32" ? ";" : delimiter)
     .filter(Boolean);
   // Last: the per-tool cache that @vibecontrols/plugin-sdk/install
   // downloads release binaries into.
   const toolCache = join(host.home, ".boff", "vibecontrols", "tools", command);
+  const paths: string[] = [];
   for (const dir of [...pathDirs, ...extraBinDirs(host), toolCache]) {
     for (const name of candidateNames(command, host.platform)) {
       const full = join(dir, name);
-      if (host.exists(full)) return full;
+      if (!paths.includes(full)) paths.push(full);
     }
   }
-  return null;
+  return paths;
+}
+
+/**
+ * Every installed copy of a CLI, in the order `resolveCli` looks: a machine
+ * can have several (for example OpenCode 2 from its installer and OpenCode 1
+ * from npm), and a provider may need a particular one.
+ */
+export function resolveCliAll(
+  command: string,
+  host: VendorCliEnv = hostEnv(),
+): string[] {
+  return cliCandidatePaths(command, host).filter((p) => host.exists(p));
+}
+
+/**
+ * Links named like the CLI whose target is gone, for example `~/.bun/bin`
+ * links left behind when another installer replaced the package. They are
+ * skipped when looking for the CLI and named in messages (BOFF-36871).
+ */
+export function danglingCliLinks(
+  command: string,
+  host: VendorCliEnv = hostEnv(),
+): string[] {
+  const dangling = host.isDanglingLink;
+  if (!dangling) return [];
+  return cliCandidatePaths(command, host).filter((p) => dangling(p));
 }
 
 /** How long a failed version check is remembered before it is retried. */
 export const FAILED_VERSION_TTL_MS = 15_000;
 
 interface VersionCacheEntry {
-  mtimeMs: number;
+  stamp: string;
   at: number;
   value: Promise<string | null>;
 }
@@ -292,17 +345,30 @@ export async function cliVersion(
 ): Promise<string | null> {
   const bin = resolveCli(command, host);
   if (!bin) return null;
-  const mtimeMs = host.mtimeMs?.(bin) ?? null;
-  if (mtimeMs === null) return runVersion(bin, args, host, timeoutMs);
+  return binaryVersion(bin, host, args, timeoutMs);
+}
+
+/**
+ * First line of `<bin> --version` for one binary path, cached like
+ * `cliVersion` until the file changes.
+ */
+export async function binaryVersion(
+  bin: string,
+  host: VendorCliEnv = hostEnv(),
+  args: string[] = ["--version"],
+  timeoutMs = 8000,
+): Promise<string | null> {
+  const stamp = host.fileStamp?.(bin) ?? null;
+  if (stamp === null) return runVersion(bin, args, host, timeoutMs);
   const key = `${bin}\u0000${args.join("\u0000")}`;
   const cached = versionCache.get(key);
-  if (cached && cached.mtimeMs === mtimeMs) {
+  if (cached && cached.stamp === stamp) {
     const value = await cached.value;
     if (value !== null || Date.now() - cached.at < FAILED_VERSION_TTL_MS)
       return value;
   }
   const entry: VersionCacheEntry = {
-    mtimeMs,
+    stamp,
     at: Date.now(),
     value: runVersion(bin, args, host, timeoutMs),
   };
