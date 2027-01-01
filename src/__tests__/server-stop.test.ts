@@ -113,11 +113,17 @@ describe("OpenCodeServerManager.close (BOFF-36977)", () => {
     mgr.close();
     // Ending a session during shutdown asks for a server to delete its
     // remote session; that must fail instead of starting a new server.
-    await expect(mgr.ensure(async () => ({}), () => {})).rejects.toThrow(
-      /closed/,
-    );
     await expect(
-      mgr.ensureAnyMode(async () => ({}), () => {}),
+      mgr.ensure(
+        async () => ({}),
+        () => {},
+      ),
+    ).rejects.toThrow(/closed/);
+    await expect(
+      mgr.ensureAnyMode(
+        async () => ({}),
+        () => {},
+      ),
     ).rejects.toThrow(/closed/);
     expect(spawned).toBe(0);
   });
@@ -134,9 +140,12 @@ describe("OpenCodeServerManager.close (BOFF-36977)", () => {
       sleepFn: async () => {},
     });
     mgr.shutdown();
-    await expect(mgr.ensure(async () => ({}), () => {})).resolves.toBe(
-      "http://localhost:45124",
-    );
+    await expect(
+      mgr.ensure(
+        async () => ({}),
+        () => {},
+      ),
+    ).resolves.toBe("http://localhost:45124");
     expect(spawned).toBe(1);
     mgr.close();
   });
