@@ -1126,6 +1126,13 @@ export class OpenCodeServerManager {
   private starting: Promise<string> | null = null;
   private startingFingerprint: string | null = null;
   private shutdownGeneration = 0;
+  /**
+   * Set by close() when the plugin shuts down: no server is started after it
+   * (BOFF-36977). Ending the open sessions during shutdown asked for a server
+   * to delete their remote sessions and started a new one, which was left
+   * running with parent pid 1 after the agent exited.
+   */
+  private closed = false;
   private readonly spawnFn: typeof Bun.spawn;
   private readonly healthCheckFn: (baseUrl: string) => Promise<boolean>;
   private readonly allocatePortFn: (preferredPort?: number) => Promise<number>;
@@ -1158,6 +1165,9 @@ export class OpenCodeServerManager {
   ): Promise<string> {
     const external = process.env["OPENCODE_URL"]?.trim();
     if (external) return external;
+    if (this.closed) {
+      throw new Error("OpenCode server manager is closed (plugin shut down)");
+    }
 
     const generation = this.shutdownGeneration;
 
@@ -1350,6 +1360,15 @@ export class OpenCodeServerManager {
     );
   }
 
+  /**
+   * Stop the managed server for good: the plugin is shutting down, and a
+   * later ensure() throws instead of starting a new server (BOFF-36977).
+   */
+  close(): void {
+    this.closed = true;
+    this.shutdown();
+  }
+
   shutdown(): void {
     this.shutdownGeneration += 1;
     if (this.proc) stopServerProcess(this.proc);
@@ -1431,7 +1450,7 @@ class OpenCodeProvider implements AIAgentProvider {
 
   /** Stop the managed OpenCode server and clean up scoped data home (called on plugin shutdown). */
   shutdownServer(): void {
-    this.server.shutdown();
+    this.server.close();
     if (this.createdScopedDataHome) {
       this.createdScopedDataHome = false;
       try {
