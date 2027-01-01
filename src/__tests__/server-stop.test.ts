@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from "bun:test";
 
-import { stopServerProcess } from "../index.js";
+import { OpenCodeServerManager, stopServerProcess } from "../index.js";
 
 function alive(pid: number): boolean {
   try {
@@ -95,5 +95,49 @@ describe("stopServerProcess (BOFF-36977)", () => {
     };
     stopServerProcess(exited, 10);
     expect(signals).toEqual(["SIGTERM"]);
+  });
+});
+
+describe("OpenCodeServerManager.close (BOFF-36977)", () => {
+  it("starts no server after the plugin shut down, so none is left behind", async () => {
+    let spawned = 0;
+    const mgr = new OpenCodeServerManager({
+      spawnFn: (() => {
+        spawned += 1;
+        return { pid: undefined, exitCode: null, kill: () => {} };
+      }) as unknown as typeof Bun.spawn,
+      healthCheckFn: async () => true,
+      allocatePortFn: async () => 45123,
+      sleepFn: async () => {},
+    });
+    mgr.close();
+    // Ending a session during shutdown asks for a server to delete its
+    // remote session; that must fail instead of starting a new server.
+    await expect(mgr.ensure(async () => ({}), () => {})).rejects.toThrow(
+      /closed/,
+    );
+    await expect(
+      mgr.ensureAnyMode(async () => ({}), () => {}),
+    ).rejects.toThrow(/closed/);
+    expect(spawned).toBe(0);
+  });
+
+  it("still restarts after a plain shutdown (a mode or key change)", async () => {
+    let spawned = 0;
+    const mgr = new OpenCodeServerManager({
+      spawnFn: (() => {
+        spawned += 1;
+        return { pid: undefined, exitCode: null, kill: () => {} };
+      }) as unknown as typeof Bun.spawn,
+      healthCheckFn: async () => true,
+      allocatePortFn: async () => 45124,
+      sleepFn: async () => {},
+    });
+    mgr.shutdown();
+    await expect(mgr.ensure(async () => ({}), () => {})).resolves.toBe(
+      "http://localhost:45124",
+    );
+    expect(spawned).toBe(1);
+    mgr.close();
   });
 });
