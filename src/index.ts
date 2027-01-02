@@ -233,12 +233,23 @@ interface AIAgentProvider {
 
 // ── Adapter Interface ───────────────────────────────────────────────────
 
+/** Per-call options of an adapter prompt. */
+export interface PromptCallOptions {
+  /**
+   * Aborted when the person cancels the request or the session ends: the
+   * call stops OpenCode's run, forwards no more text and rejects with
+   * "Request cancelled" (BOFF-36870).
+   */
+  signal?: AbortSignal;
+}
+
 interface ProviderAdapter {
   sendPrompt(
     prompt: string,
     model: string,
     config: AISessionConfig,
     remoteSessionId?: string,
+    options?: PromptCallOptions,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -252,6 +263,7 @@ interface ProviderAdapter {
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
     remoteSessionId?: string,
+    options?: PromptCallOptions,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -328,6 +340,16 @@ const CLI_NPM_SPEC = OPENCODE_NPM_SPEC;
 
 /** How long the event stream may take to open before a reply is sent. */
 const EVENT_STREAM_OPEN_TIMEOUT_MS = 5_000;
+/** How long the server may take to confirm that it stopped a run. */
+const REMOTE_ABORT_TIMEOUT_MS = 5_000;
+
+/**
+ * The error of a cancelled request, the same text the other providers use
+ * (BOFF-36870).
+ */
+function requestCancelled(): Error {
+  return new Error("Request cancelled");
+}
 
 /** How long a read of OpenCode's model list is reused. */
 const MODEL_CATALOG_TTL_MS = 30_000;
@@ -611,6 +633,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
    */
   private readonly resolveReadBaseUrl: () => Promise<string>;
 
+  /** Stops of OpenCode runs still on their way, by OpenCode session. */
+  private readonly stopsInFlight = new Map<string, Promise<void>>();
+
   constructor(
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
     resolveKeysSet?: () => Promise<ReadonlySet<string> | null>,
@@ -710,6 +735,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     model: string,
     config: AISessionConfig,
     remoteSessionId?: string,
+    options: PromptCallOptions = {},
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -721,10 +747,103 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     if (!sessionId) {
       throw new Error("Remote session ID is required for SDK mode");
     }
+    const { signal } = options;
+    if (signal?.aborted) throw requestCancelled();
 
     const effectiveMode = normalizePermissionMode(config.permissionMode);
     const directory = resolveSessionDirectory(config.workingDirectory);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
+    // A stop of the previous run that is still on its way would end this
+    // run too, so the new prompt goes out after it.
+    await this.stopsInFlight.get(sessionId);
+    if (signal?.aborted) throw requestCancelled();
+    // A cancel must stop OpenCode's run as well, not only this request:
+    // OpenCode keeps writing a reply whose request was closed (BOFF-36870).
+    let stopping: Promise<void> | null = null;
+    const stopRemote = (): void => {
+      stopping = this.abortRemoteSession(baseUrl, sessionId, directory);
+    };
+    signal?.addEventListener("abort", stopRemote, { once: true });
+    try {
+      const result = await this.postMessage(
+        baseUrl,
+        sessionId,
+        directory,
+        prompt,
+        model,
+        effectiveMode,
+        signal,
+      );
+      if (signal?.aborted) throw requestCancelled();
+      return result;
+    } catch (err) {
+      if (!signal?.aborted) throw err;
+      // Report the cancel once OpenCode confirmed the stop (or gave up), so
+      // the next prompt does not find the old run still writing.
+      await stopping;
+      throw requestCancelled();
+    } finally {
+      signal?.removeEventListener("abort", stopRemote);
+    }
+  }
+
+  /**
+   * Ask the OpenCode server to stop the session's run (`POST
+   * /session/{id}/abort`). Best effort: the request is already cancelled on
+   * our side, so a failure here changes nothing for the person.
+   */
+  private abortRemoteSession(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+  ): Promise<void> {
+    const stop = this.sendRemoteAbort(baseUrl, sessionId, directory).finally(
+      () => {
+        if (this.stopsInFlight.get(sessionId) === stop) {
+          this.stopsInFlight.delete(sessionId);
+        }
+      },
+    );
+    this.stopsInFlight.set(sessionId, stop);
+    return stop;
+  }
+
+  private async sendRemoteAbort(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+  ): Promise<void> {
+    try {
+      await fetch(
+        withSessionDirectory(
+          `${baseUrl}/session/${sessionId}/abort`,
+          directory,
+        ),
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(REMOTE_ABORT_TIMEOUT_MS),
+        },
+      );
+    } catch {
+      // Best effort, see above.
+    }
+  }
+
+  private async postMessage(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+    prompt: string,
+    model: string,
+    effectiveMode: PermissionMode,
+    signal: AbortSignal | undefined,
+  ): Promise<{
+    content: string;
+    inputTokens: number;
+    outputTokens: number;
+    remoteSessionId?: string;
+    metadata?: Record<string, unknown>;
+  }> {
     const permPayload = buildMessagePermissionPayload(effectiveMode);
     let requestedModel = normalizeRequestedModel(model);
     if (!requestedModel) {
@@ -751,6 +870,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
             : {}),
           ...permPayload,
         }),
+        ...(signal ? { signal } : {}),
       },
     );
 
@@ -777,6 +897,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     }
 
     const data = (await res.json()) as OpenCodeMessageResponse;
+    // The run was stopped because the request was cancelled: whatever
+    // OpenCode answered is not the reply (BOFF-36870).
+    if (signal?.aborted) throw requestCancelled();
     const content = extractMessageText(data);
     const failure = messageError(data);
     if (failure && !content) throw new Error(failure);
@@ -805,6 +928,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
     remoteSessionId?: string,
+    options: PromptCallOptions = {},
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -812,6 +936,8 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     remoteSessionId?: string;
     metadata?: Record<string, unknown>;
   }> {
+    const { signal } = options;
+    if (signal?.aborted) throw requestCancelled();
     // The message endpoint answers only when the reply is complete, so the
     // text is read from the server's event stream while it runs
     // (BOFF-36870). Without the event stream the reply arrives in one piece,
@@ -823,28 +949,42 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     );
     let live: OpenCodeTurnText | null = null;
     let events: { close: () => void } | null = null;
-    if (sessionId) {
-      const turn = new OpenCodeTurnText(sessionId, (piece) => {
-        if (events) forwarder.push(piece);
-      });
-      events = await this.openEventStream(
-        await this.resolveBaseUrl(
-          normalizePermissionMode(config.permissionMode),
-        ),
-        directory,
-        (json) => turn.handle(json),
-      );
-      if (events) live = turn;
-    }
-    let result: Awaited<ReturnType<OpenCodeSdkAdapter["sendPrompt"]>>;
-    try {
-      result = await this.sendPrompt(prompt, model, config, remoteSessionId);
-    } finally {
-      // Late events after the answer are not shown; the answer below is.
+    // After a cancel no text is forwarded, also none already on its way.
+    const closeEvents = (): void => {
       const open = events;
       events = null;
       open?.close();
+    };
+    signal?.addEventListener("abort", closeEvents, { once: true });
+    let result: Awaited<ReturnType<OpenCodeSdkAdapter["sendPrompt"]>>;
+    try {
+      if (sessionId) {
+        const turn = new OpenCodeTurnText(sessionId, (piece) => {
+          if (events && !signal?.aborted) forwarder.push(piece);
+        });
+        events = await this.openEventStream(
+          await this.resolveBaseUrl(
+            normalizePermissionMode(config.permissionMode),
+          ),
+          directory,
+          (json) => turn.handle(json),
+        );
+        if (events) live = turn;
+        if (signal?.aborted) throw requestCancelled();
+      }
+      result = await this.sendPrompt(
+        prompt,
+        model,
+        config,
+        remoteSessionId,
+        options,
+      );
+    } finally {
+      // Late events after the answer are not shown; the answer below is.
+      signal?.removeEventListener("abort", closeEvents);
+      closeEvents();
     }
+    if (signal?.aborted) throw requestCancelled();
     const messageId = result.metadata?.["messageId"];
     const content = live
       ? live.replyText(
@@ -1737,6 +1877,9 @@ class OpenCodeProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
+    // Cancel and session end stop this request too (BOFF-36870).
+    const controller = new AbortController();
+    session.abortController = controller;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1751,6 +1894,7 @@ class OpenCodeProvider implements AIAgentProvider {
         model,
         session.config,
         remoteId,
+        { signal: controller.signal },
       );
       const durationMs = Date.now() - startTime;
 
@@ -1766,6 +1910,7 @@ class OpenCodeProvider implements AIAgentProvider {
         usedModel,
       );
       session.status = "active";
+      this.releaseAbortController(session, controller);
       session.updatedAt = new Date().toISOString();
 
       return {
@@ -1777,10 +1922,38 @@ class OpenCodeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, controller);
       throw err;
     }
+  }
+
+  /** Forget the request's controller unless a newer request replaced it. */
+  private releaseAbortController(
+    session: ManagedSession,
+    controller: AbortController,
+  ): void {
+    if (session.abortController === controller) session.abortController = null;
+  }
+
+  /**
+   * A failed request leaves the session in error, a cancelled one leaves it
+   * ready for the next prompt (cancelRequest already set it active).
+   */
+  private settleFailedRequest(
+    session: ManagedSession,
+    controller: AbortController,
+  ): void {
+    // A cancelled request settles only after OpenCode confirmed the stop; a
+    // prompt sent in the meantime owns the session's status by then.
+    const superseded =
+      session.abortController !== null &&
+      session.abortController !== controller;
+    this.releaseAbortController(session, controller);
+    if (superseded) return;
+    if (session.status !== "terminated") {
+      session.status = controller.signal.aborted ? "active" : "error";
+    }
+    session.updatedAt = new Date().toISOString();
   }
 
   async streamPrompt(
@@ -1795,7 +1968,8 @@ class OpenCodeProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
-    session.abortController = new AbortController();
+    const controller = new AbortController();
+    session.abortController = controller;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1811,6 +1985,7 @@ class OpenCodeProvider implements AIAgentProvider {
         session.config,
         onChunk ?? (() => {}),
         remoteId,
+        { signal: controller.signal },
       );
       const durationMs = Date.now() - startTime;
 
@@ -1826,7 +2001,7 @@ class OpenCodeProvider implements AIAgentProvider {
         usedModel,
       );
       session.status = "active";
-      session.abortController = null;
+      this.releaseAbortController(session, controller);
       session.updatedAt = new Date().toISOString();
 
       return {
@@ -1838,9 +2013,7 @@ class OpenCodeProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.abortController = null;
-      session.updatedAt = new Date().toISOString();
+      this.settleFailedRequest(session, controller);
       throw err;
     }
   }
