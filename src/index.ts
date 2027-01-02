@@ -720,6 +720,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     message: string,
   ) => void;
 
+  /** Stops of OpenCode runs still on their way, by OpenCode session. */
+  private readonly stopsInFlight = new Map<string, Promise<void>>();
+
   constructor(
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
     resolveKeysSet?: () => Promise<ReadonlySet<string> | null>,
@@ -874,6 +877,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     const effectiveMode = normalizePermissionMode(config.permissionMode);
     const directory = resolveSessionDirectory(config.workingDirectory);
     const baseUrl = await this.resolveBaseUrl(effectiveMode);
+    // A stop of the previous run that is still on its way would end this
+    // run too, so the new prompt goes out after it.
+    await this.stopsInFlight.get(sessionId);
     if (signal?.aborted) throw requestCancelled();
 
     // Stops the message request: a cancel, or a turn that went silent.
@@ -1084,7 +1090,23 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
    * /session/{id}/abort`). Best effort: the request is already cancelled on
    * our side, so a failure here changes nothing for the person.
    */
-  private async abortRemoteSession(
+  private abortRemoteSession(
+    baseUrl: string,
+    sessionId: string,
+    directory: string | undefined,
+  ): Promise<void> {
+    const stop = this.sendRemoteAbort(baseUrl, sessionId, directory).finally(
+      () => {
+        if (this.stopsInFlight.get(sessionId) === stop) {
+          this.stopsInFlight.delete(sessionId);
+        }
+      },
+    );
+    this.stopsInFlight.set(sessionId, stop);
+    return stop;
+  }
+
+  private async sendRemoteAbort(
     baseUrl: string,
     sessionId: string,
     directory: string | undefined,

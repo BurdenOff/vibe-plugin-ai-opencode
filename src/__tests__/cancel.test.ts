@@ -309,4 +309,69 @@ describe("cancel of an OpenCode reply (BOFF-36870)", () => {
     provider.settleFailedRequest(session, old);
     expect(session.status).toBe("active");
   });
+
+  it("sends the next prompt only after OpenCode took the stop of the cancelled one", async () => {
+    const order: string[] = [];
+    let messages = 0;
+    let release: () => void = () => {};
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `/session/${SESSION}/abort`) {
+          order.push("abort:start");
+          await Bun.sleep(200);
+          order.push("abort:done");
+          release();
+          return Response.json(true);
+        }
+        if (url.pathname === `/session/${SESSION}/message`) {
+          messages++;
+          order.push(`message:${messages}`);
+          if (messages === 1) {
+            // The first run ends only when it is stopped.
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            return Response.json({ info: { id: "m1" }, parts: [] });
+          }
+          return Response.json({
+            info: { id: "m2" },
+            parts: [{ type: "text", text: "second" }],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    stops.push(() => server.stop(true));
+    const url = `http://127.0.0.1:${server.port}`;
+    const adapter = new OpenCodeSdkAdapter(async () => url);
+    const controller = new AbortController();
+    const first = adapter.sendPrompt(
+      "one",
+      "opencode/big-pickle",
+      config,
+      SESSION,
+      {
+        signal: controller.signal,
+      },
+    );
+    const firstError = first.catch((err: unknown) => err);
+    while (messages === 0) await Bun.sleep(5);
+    controller.abort();
+    const second = await adapter.sendPrompt(
+      "two",
+      "opencode/big-pickle",
+      config,
+      SESSION,
+    );
+    expect(String(await firstError)).toContain("Request cancelled");
+    expect(second.content).toBe("second");
+    expect(order).toEqual([
+      "message:1",
+      "abort:start",
+      "abort:done",
+      "message:2",
+    ]);
+  });
 });
