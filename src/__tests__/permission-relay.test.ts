@@ -615,7 +615,11 @@ interface FakeServer {
  * it never asks and never answers (a run that went quiet).
  */
 function fakeServer(
-  opts: { silent?: boolean; replyDelayMs?: number } = {},
+  opts: {
+    silent?: boolean;
+    replyDelayMs?: number;
+    failAfterAsk?: boolean;
+  } = {},
 ): FakeServer {
   let subscriber: ReadableStreamDefaultController<Uint8Array> | null = null;
   let answered: (reply: string) => void = () => {};
@@ -670,6 +674,11 @@ function fakeServer(
         }
         await Bun.sleep(20);
         subscriber?.enqueue(sse(askedV1("per_1")));
+        if (opts.failAfterAsk) {
+          // The message request fails while the approval is still open.
+          await Bun.sleep(50);
+          return new Response("server error", { status: 500 });
+        }
         const reply = await answer;
         return Response.json({
           info: { id: "m2" },
@@ -765,6 +774,41 @@ describe("a turn with a permission request (BOFF-36881)", () => {
       adapter.sendPrompt("hi", "opencode/big-pickle", config, SESSION),
     ).rejects.toThrow("OpenCode sent nothing for 1 minute");
     expect(server.aborts).toBe(1);
+  });
+
+  it("lets no open approval start a command after the turn failed", async () => {
+    const server = fakeServer({ failAfterAsk: true });
+    let decisionSignal: AbortSignal | undefined;
+    const adapter = new OpenCodeSdkAdapter(
+      async () => server.url,
+      undefined,
+      undefined,
+      {
+        decidePermission: (_ask, context) => {
+          decisionSignal = context.signal;
+          // The person approves only after the turn has already failed.
+          return new Promise((resolve) => {
+            const timer = setTimeout(() => resolve({ reply: "once" }), 400);
+            context.signal?.addEventListener("abort", () => {
+              clearTimeout(timer);
+              resolve({
+                reply: "reject",
+                message: "The request was cancelled.",
+              });
+            });
+          });
+        },
+      },
+    );
+    await expect(
+      adapter.sendPrompt("list", "opencode/big-pickle", config, SESSION, {
+        approvalSessionId: "vc-1",
+      }),
+    ).rejects.toThrow();
+    expect(decisionSignal?.aborted).toBe(true);
+    expect(server.aborts).toBe(1);
+    await Bun.sleep(600);
+    expect(server.replies.some((r) => r.body["reply"] === "once")).toBe(false);
   });
 
   it("rejects as cancelled when the cancel comes while an answer is still being sent", async () => {

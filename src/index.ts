@@ -972,7 +972,13 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       if (run.signal.aborted) throw requestCancelled();
     } catch (err) {
       if (!run.signal.aborted && !signal?.aborted) {
-        if (!isIdleTimeout(err)) throw err;
+        if (!isIdleTimeout(err)) {
+          // A failed turn ends here: approvals still pending must not start
+          // a command after it, and OpenCode's run stops with it.
+          stop();
+          await stopping;
+          throw err;
+        }
         // Without the event stream Bun's idle limit ended the request: stop
         // OpenCode's run too and say what happened, not only "The operation
         // timed out." (BOFF-36881).
