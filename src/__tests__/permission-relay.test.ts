@@ -307,6 +307,17 @@ describe("WorkspaceApprovals", () => {
     });
   });
 
+  it("asks the service for the decision with the request, for approvals settled at once", async () => {
+    const calls: Call[] = [];
+    const approvals = new WorkspaceApprovals(
+      () => host(() => ({ errors: [{ message: "x" }] }), calls),
+      { sleep: noSleep },
+    );
+    await approvals.decide(bashAsk, { sessionId: "s" });
+    expect(calls[0]?.query).toContain("decisionScope");
+    expect(calls[0]?.query).toContain("decisionReason");
+  });
+
   it("passes the person's reason for a denial to the model", async () => {
     const approvals = new WorkspaceApprovals(
       () =>

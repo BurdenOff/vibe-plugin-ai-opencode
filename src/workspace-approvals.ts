@@ -59,6 +59,8 @@ const REQUEST_APPROVAL = /* GraphQL */ `
       id
       status
       expiresAt
+      decisionScope
+      decisionReason
     }
   }
 `;
