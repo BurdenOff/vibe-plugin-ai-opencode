@@ -44,7 +44,9 @@ export interface PermissionDecision {
 }
 
 /** Decides one permission request; must settle (never wait forever). */
-export type PermissionDecider = (ask: PermissionAsk) => Promise<PermissionDecision>;
+export type PermissionDecider = (
+  ask: PermissionAsk,
+) => Promise<PermissionDecision>;
 
 /** Sends the decision to OpenCode. */
 export type PermissionReplier = (
@@ -72,7 +74,9 @@ function strings(value: unknown): string[] {
  * Reads a permission request from one event (the JSON of a `data:` payload),
  * or null when the event is none.
  */
-export function parsePermissionAsk(event: Record<string, unknown>): PermissionAsk | null {
+export function parsePermissionAsk(
+  event: Record<string, unknown>,
+): PermissionAsk | null {
   const props = record(event["properties"]);
   if (!props) return null;
   const id = text(props["id"]);
@@ -232,7 +236,10 @@ export function refusalNote(ask: PermissionAsk, reason: string): string {
 }
 
 /** The reply text with the notes for the person at its end. */
-export function withRefusalNotes(content: string, notes: readonly string[]): string {
+export function withRefusalNotes(
+  content: string,
+  notes: readonly string[],
+): string {
   if (!notes.length) return content;
   const block = notes.map((note) => `> ${note}`).join("\n>\n");
   return content ? `${content}\n\n${block}` : block;

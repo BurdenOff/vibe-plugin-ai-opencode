@@ -50,7 +50,9 @@ const POLL_MS = 2_000;
 const SETTLE_GRACE_MS = 10_000;
 
 const REQUEST_APPROVAL = /* GraphQL */ `
-  mutation RequestOpenCodeCommandApproval($input: RequestCommandApprovalInput!) {
+  mutation RequestOpenCodeCommandApproval(
+    $input: RequestCommandApprovalInput!
+  ) {
     requestCommandApproval(input: $input) {
       id
       status
@@ -90,7 +92,11 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function refuse(ask: PermissionAsk, reason: string, toModel: string): PermissionDecision {
+function refuse(
+  ask: PermissionAsk,
+  reason: string,
+  toModel: string,
+): PermissionDecision {
   return { reply: "reject", message: toModel, note: refusalNote(ask, reason) };
 }
 
@@ -111,7 +117,10 @@ export class WorkspaceApprovals {
   }
 
   /** The person's decision on `ask`, or a refusal; always settles. */
-  async decide(ask: PermissionAsk, context: ApprovalRequestContext): Promise<PermissionDecision> {
+  async decide(
+    ask: PermissionAsk,
+    context: ApprovalRequestContext,
+  ): Promise<PermissionDecision> {
     const host = this.host();
     const query = host?.workspaceQuery?.bind(host);
     if (!host || !query || host.isGatewayConfigured?.() === false) {
@@ -124,18 +133,23 @@ export class WorkspaceApprovals {
     const agentId = (await host.getAgentRecordId?.().catch(() => null)) ?? null;
     let created: ApprovalRow | null = null;
     try {
-      const res = await query<{ requestCommandApproval?: ApprovalRow }>(REQUEST_APPROVAL, {
-        input: {
-          sessionId: context.sessionId,
-          ...(agentId ? { agentId } : {}),
-          provider: "opencode",
-          toolName: ask.permission,
-          command: describeAsk(ask),
-          ...(context.workingDirectory ? { workingDirectory: context.workingDirectory } : {}),
-          timeoutMs: this.timeoutMs,
-          metadata: { opencodeRequestId: ask.id, patterns: ask.patterns },
+      const res = await query<{ requestCommandApproval?: ApprovalRow }>(
+        REQUEST_APPROVAL,
+        {
+          input: {
+            sessionId: context.sessionId,
+            ...(agentId ? { agentId } : {}),
+            provider: "opencode",
+            toolName: ask.permission,
+            command: describeAsk(ask),
+            ...(context.workingDirectory
+              ? { workingDirectory: context.workingDirectory }
+              : {}),
+            timeoutMs: this.timeoutMs,
+            metadata: { opencodeRequestId: ask.id, patterns: ask.patterns },
+          },
         },
-      });
+      );
       created = res.data?.requestCommandApproval ?? null;
       if (!created?.id) {
         this.log(
@@ -143,7 +157,9 @@ export class WorkspaceApprovals {
         );
       }
     } catch (err) {
-      this.log(`Approval request failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.log(
+        `Approval request failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
     if (!created?.id) {
       return refuse(
@@ -163,7 +179,8 @@ export class WorkspaceApprovals {
   ): Promise<PermissionDecision> {
     const expires = Date.parse(created.expiresAt ?? "");
     const deadline =
-      (Number.isFinite(expires) ? expires : Date.now() + this.timeoutMs) + SETTLE_GRACE_MS;
+      (Number.isFinite(expires) ? expires : Date.now() + this.timeoutMs) +
+      SETTLE_GRACE_MS;
     let row: ApprovalRow = created;
     while (row.status === "PENDING") {
       if (signal?.aborted) {
@@ -173,13 +190,18 @@ export class WorkspaceApprovals {
       await this.sleep(this.pollMs, signal);
       if (signal?.aborted) continue;
       try {
-        const res = await query<{ commandApproval?: ApprovalRow | null }>(READ_APPROVAL, {
-          id: created.id,
-        });
+        const res = await query<{ commandApproval?: ApprovalRow | null }>(
+          READ_APPROVAL,
+          {
+            id: created.id,
+          },
+        );
         if (res.data?.commandApproval) row = res.data.commandApproval;
       } catch (err) {
         // A failed read is tried again until the deadline.
-        this.log(`Approval read failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.log(
+          `Approval read failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     switch (row.status) {
@@ -195,7 +217,10 @@ export class WorkspaceApprovals {
         };
       }
       case "CANCELLED":
-        return { reply: "reject", message: "The approval request was cancelled." };
+        return {
+          reply: "reject",
+          message: "The approval request was cancelled.",
+        };
       default:
         return refuse(
           ask,

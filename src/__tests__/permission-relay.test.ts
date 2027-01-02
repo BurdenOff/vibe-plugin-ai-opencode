@@ -219,13 +219,19 @@ interface Call {
 }
 
 function host(
-  answer: (call: Call) => { data?: unknown; errors?: Array<{ message: string }> },
+  answer: (call: Call) => {
+    data?: unknown;
+    errors?: Array<{ message: string }>;
+  },
   calls: Call[] = [],
 ): ApprovalHost {
   return {
     isGatewayConfigured: () => true,
     getAgentRecordId: async () => "agent-1",
-    async workspaceQuery<T>(query: string, variables?: Record<string, unknown>) {
+    async workspaceQuery<T>(
+      query: string,
+      variables?: Record<string, unknown>,
+    ) {
       const call = { query, ...(variables ? { variables } : {}) };
       calls.push(call);
       return answer(call) as { data?: T; errors?: Array<{ message: string }> };
@@ -422,9 +428,9 @@ describe("WorkspaceApprovals", () => {
           })),
         { sleep: noSleep },
       );
-      expect(
-        (await approvals.decide(bashAsk, { sessionId: "s" })).reply,
-      ).toBe("reject");
+      expect((await approvals.decide(bashAsk, { sessionId: "s" })).reply).toBe(
+        "reject",
+      );
     }
   });
 
@@ -563,12 +569,17 @@ describe("a turn with a permission request (BOFF-36881)", () => {
   it("runs the command once the person approves it", async () => {
     const server = fakeServer();
     const asked: Array<[PermissionAsk, string]> = [];
-    const adapter = new OpenCodeSdkAdapter(async () => server.url, undefined, undefined, {
-      decidePermission: async (ask, context) => {
-        asked.push([ask, context.sessionId]);
-        return { reply: "once" };
+    const adapter = new OpenCodeSdkAdapter(
+      async () => server.url,
+      undefined,
+      undefined,
+      {
+        decidePermission: async (ask, context) => {
+          asked.push([ask, context.sessionId]);
+          return { reply: "once" };
+        },
       },
-    });
+    );
     const result = await adapter.sendPrompt(
       "list the folder",
       "opencode/big-pickle",
@@ -609,9 +620,14 @@ describe("a turn with a permission request (BOFF-36881)", () => {
 
   it("stops a turn from which OpenCode sends nothing, with a message", async () => {
     const server = fakeServer({ silent: true });
-    const adapter = new OpenCodeSdkAdapter(async () => server.url, undefined, undefined, {
-      inactivityLimitMs: 300,
-    });
+    const adapter = new OpenCodeSdkAdapter(
+      async () => server.url,
+      undefined,
+      undefined,
+      {
+        inactivityLimitMs: 300,
+      },
+    );
     await expect(
       adapter.sendPrompt("hi", "opencode/big-pickle", config, SESSION),
     ).rejects.toThrow("OpenCode sent nothing for 1 minute");

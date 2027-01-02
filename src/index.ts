@@ -933,16 +933,19 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       });
       if (signal?.aborted) throw requestCancelled();
       if (events) {
-        watchdog = setInterval(() => {
-          if (relay.waiting) {
-            lastActivity = Date.now();
-            return;
-          }
-          if (Date.now() - lastActivity >= this.inactivityLimitMs) {
-            stalled = true;
-            stop();
-          }
-        }, Math.min(INACTIVITY_CHECK_MS, this.inactivityLimitMs));
+        watchdog = setInterval(
+          () => {
+            if (relay.waiting) {
+              lastActivity = Date.now();
+              return;
+            }
+            if (Date.now() - lastActivity >= this.inactivityLimitMs) {
+              stalled = true;
+              stop();
+            }
+          },
+          Math.min(INACTIVITY_CHECK_MS, this.inactivityLimitMs),
+        );
       }
       result = await this.postMessage(
         baseUrl,
@@ -972,7 +975,8 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       // Report the stop once OpenCode confirmed it (or gave up), so the next
       // prompt does not find the old run still writing.
       await stopping;
-      if (stalled && !signal?.aborted) throw turnStalled(this.inactivityLimitMs);
+      if (stalled && !signal?.aborted)
+        throw turnStalled(this.inactivityLimitMs);
       throw requestCancelled();
     } finally {
       if (watchdog) clearInterval(watchdog);
