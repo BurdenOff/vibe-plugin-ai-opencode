@@ -968,6 +968,8 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
       if (run.signal.aborted) throw requestCancelled();
       // Answers still being sent belong to this turn.
       await relay.settled();
+      // A cancel while they settled still wins over the finished reply.
+      if (run.signal.aborted) throw requestCancelled();
     } catch (err) {
       if (!run.signal.aborted && !signal?.aborted) {
         if (!isIdleTimeout(err)) throw err;

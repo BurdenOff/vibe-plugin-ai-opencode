@@ -566,7 +566,9 @@ interface FakeServer {
  * request is answered, like OpenCode 1.x with `bash: "ask"`. With `silent`
  * it never asks and never answers (a run that went quiet).
  */
-function fakeServer(opts: { silent?: boolean } = {}): FakeServer {
+function fakeServer(
+  opts: { silent?: boolean; replyDelayMs?: number } = {},
+): FakeServer {
   let subscriber: ReadableStreamDefaultController<Uint8Array> | null = null;
   let answered: (reply: string) => void = () => {};
   const answer = new Promise<string>((resolve) => {
@@ -602,6 +604,7 @@ function fakeServer(opts: { silent?: boolean } = {}): FakeServer {
         const body = (await req.json()) as Record<string, unknown>;
         state.replies.push({ path: url.pathname, body });
         answered(String(body["reply"]));
+        if (opts.replyDelayMs) await Bun.sleep(opts.replyDelayMs);
         return Response.json(true);
       }
       if (url.pathname === `/session/${SESSION}/abort`) {
@@ -714,5 +717,28 @@ describe("a turn with a permission request (BOFF-36881)", () => {
       adapter.sendPrompt("hi", "opencode/big-pickle", config, SESSION),
     ).rejects.toThrow("OpenCode sent nothing for 1 minute");
     expect(server.aborts).toBe(1);
+  });
+
+  it("rejects as cancelled when the cancel comes while an answer is still being sent", async () => {
+    const server = fakeServer({ replyDelayMs: 300 });
+    const controller = new AbortController();
+    const adapter = new OpenCodeSdkAdapter(
+      async () => server.url,
+      undefined,
+      undefined,
+      {
+        decidePermission: async () => {
+          // Cancel once the answer is on its way and the run has finished.
+          setTimeout(() => controller.abort(), 100);
+          return { reply: "once" };
+        },
+      },
+    );
+    await expect(
+      adapter.sendPrompt("list", "opencode/big-pickle", config, SESSION, {
+        signal: controller.signal,
+        approvalSessionId: "vc-1",
+      }),
+    ).rejects.toThrow("Request cancelled");
   });
 });
