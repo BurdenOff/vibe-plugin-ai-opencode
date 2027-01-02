@@ -2167,7 +2167,13 @@ class OpenCodeProvider implements AIAgentProvider {
     session: ManagedSession,
     controller: AbortController,
   ): void {
+    // A cancelled request settles only after OpenCode confirmed the stop; a
+    // prompt sent in the meantime owns the session's status by then.
+    const superseded =
+      session.abortController !== null &&
+      session.abortController !== controller;
     this.releaseAbortController(session, controller);
+    if (superseded) return;
     if (session.status !== "terminated") {
       session.status = controller.signal.aborted ? "active" : "error";
     }
