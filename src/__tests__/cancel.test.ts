@@ -276,4 +276,37 @@ describe("cancel of an OpenCode reply (BOFF-36870)", () => {
     // A cancelled request is no error: the session takes the next prompt.
     expect(await provider.getSessionStatus(id)).toBe("active");
   });
+
+  it("a cancelled request that settles late leaves a newer prompt's status alone", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "opencode-cancel-"));
+    dirs.push(dataDir);
+    const plugin = createPlugin({ name: "cancel-race", dataDir });
+    const provider = plugin.providers!.ai as unknown as {
+      sessions: Map<
+        string,
+        { status: string; abortController: AbortController | null }
+      >;
+      createSession(c: typeof config): Promise<{ id: string }>;
+      settleFailedRequest(
+        session: { status: string; abortController: AbortController | null },
+        controller: AbortController,
+      ): void;
+    };
+    const { id } = await provider.createSession(config);
+    const session = provider.sessions.get(id)!;
+    const old = new AbortController();
+    old.abort();
+    // A new prompt started while the old one waited for OpenCode's stop.
+    const newer = new AbortController();
+    session.abortController = newer;
+    session.status = "processing";
+    provider.settleFailedRequest(session, old);
+    expect(session.status).toBe("processing");
+    expect(session.abortController).toBe(newer);
+
+    // Without a newer prompt the cancelled session is ready again.
+    session.abortController = null;
+    provider.settleFailedRequest(session, old);
+    expect(session.status).toBe("active");
+  });
 });
