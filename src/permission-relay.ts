@@ -43,9 +43,14 @@ export interface PermissionDecision {
   note?: string;
 }
 
-/** Decides one permission request; must settle (never wait forever). */
+/**
+ * Decides one permission request; must settle (never wait forever). `signal`
+ * is aborted when OpenCode settled the request by itself (see
+ * PermissionRelay.handle), so nobody needs to be asked any more.
+ */
 export type PermissionDecider = (
   ask: PermissionAsk,
+  signal: AbortSignal,
 ) => Promise<PermissionDecision>;
 
 /** Sends the decision to OpenCode. */
@@ -139,6 +144,8 @@ export class PermissionRelay {
   /** The turn's session and the subagent sessions it started. */
   private readonly sessions: Set<string>;
   private readonly handled = new Set<string>();
+  /** Requests still being decided, to stop when OpenCode settles them. */
+  private readonly deciding = new Map<string, AbortController>();
   private readonly pending = new Set<Promise<void>>();
   private readonly notes: string[] = [];
   private waitingCount = 0;
@@ -166,6 +173,15 @@ export class PermissionRelay {
     const session = eventSessionId(event);
     if (!session || !this.sessions.has(session)) return;
     this.onActivity();
+    if (type === "permission.replied" || type === "permission.v2.replied") {
+      // OpenCode settled the request itself: a refusal of another request of
+      // the session rejects all of them, an "always" allows the matching
+      // ones. Whatever the person would decide no longer matters, so the
+      // turn does not wait for it.
+      const requestId = text(record(event["properties"])?.["requestID"]);
+      if (requestId) this.deciding.get(requestId)?.abort();
+      return;
+    }
     const ask = parsePermissionAsk(event);
     if (!ask || this.handled.has(ask.id)) return;
     this.handled.add(ask.id);
@@ -192,9 +208,11 @@ export class PermissionRelay {
 
   private async answer(ask: PermissionAsk): Promise<void> {
     this.waitingCount++;
+    const settledElsewhere = new AbortController();
+    this.deciding.set(ask.id, settledElsewhere);
     let decision: PermissionDecision;
     try {
-      decision = await this.decide(ask);
+      decision = await this.decide(ask, settledElsewhere.signal);
     } catch (err) {
       // A decider must not fail, but a refusal is the safe answer if it does.
       this.log(
@@ -206,9 +224,12 @@ export class PermissionRelay {
         note: refusalNote(ask, "no decision could be made"),
       };
     } finally {
+      this.deciding.delete(ask.id);
       this.waitingCount--;
       this.onActivity();
     }
+    // Nothing left to answer, and no note: nobody was refused anything.
+    if (settledElsewhere.signal.aborted) return;
     if (decision.note && !this.notes.includes(decision.note)) {
       this.notes.push(decision.note);
     }

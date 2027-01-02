@@ -920,7 +920,13 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     let lastActivity = Date.now();
     const relay = new PermissionRelay(
       sessionId,
-      (ask) => this.decidePermission(ask, config, options, run.signal),
+      (ask, settledElsewhere) =>
+        this.decidePermission(
+          ask,
+          config,
+          options,
+          AbortSignal.any([run.signal, settledElsewhere]),
+        ),
       (ask, decision) =>
         this.replyToPermission(baseUrl, directory, ask, decision),
       () => {

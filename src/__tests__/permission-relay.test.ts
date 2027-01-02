@@ -151,6 +151,67 @@ describe("PermissionRelay", () => {
     expect(logs[0]).toContain("boom");
   });
 
+  it("stops deciding a request that OpenCode settled by itself", async () => {
+    // A refusal of one request makes OpenCode reject the session's other
+    // open requests; the turn must not wait for the person on those.
+    const replies: string[] = [];
+    const relay = new PermissionRelay(
+      SESSION,
+      (ask, settledElsewhere) =>
+        ask.id === "per_1"
+          ? Promise.resolve({ reply: "reject" as const })
+          : new Promise<PermissionDecision>((resolve) => {
+              settledElsewhere.addEventListener("abort", () =>
+                resolve({ reply: "reject", note: "nobody answered" }),
+              );
+            }),
+      async (ask) => {
+        replies.push(ask.id);
+      },
+    );
+    relay.handle(askedV1("per_1"));
+    relay.handle(askedV1("per_2"));
+    expect(relay.waiting).toBe(true);
+    relay.handle({
+      type: "permission.replied",
+      properties: { sessionID: SESSION, requestID: "per_2", reply: "reject" },
+    });
+    await relay.settled();
+    expect(relay.waiting).toBe(false);
+    // Only the request still open at OpenCode is answered, and no note says
+    // that the person was not asked.
+    expect(replies).toEqual(["per_1"]);
+    expect(relay.refusalNotes).toEqual([]);
+  });
+
+  it("stops deciding an OpenCode 2 request settled by itself", async () => {
+    const answered: string[] = [];
+    const relay = new PermissionRelay(
+      SESSION,
+      (_ask, settledElsewhere) =>
+        new Promise<PermissionDecision>((resolve) => {
+          settledElsewhere.addEventListener("abort", () =>
+            resolve({ reply: "reject" }),
+          );
+        }),
+      async (ask) => {
+        answered.push(ask.id);
+      },
+    );
+    relay.handle({
+      type: "permission.v2.asked",
+      properties: { id: "per_v2", sessionID: SESSION, action: "bash" },
+    });
+    relay.handle({
+      type: "permission.v2.replied",
+      properties: { sessionID: SESSION, requestID: "per_v2", reply: "always" },
+    });
+    await relay.settled();
+    expect(relay.waiting).toBe(false);
+    expect(answered).toEqual([]);
+    expect(relay.refusalNotes).toEqual([]);
+  });
+
   it("reports waiting while a decision is open and keeps one note per refusal", async () => {
     let release: (d: PermissionDecision) => void = () => {};
     const relay = new PermissionRelay(
