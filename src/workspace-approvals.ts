@@ -39,6 +39,8 @@ export interface WorkspaceApprovalsOptions {
   timeoutMs?: number;
   /** How often the decision is read. */
   pollMs?: number;
+  /** The longest one call to the workspace may take. */
+  rpcTimeoutMs?: number;
   log?: (message: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -92,6 +94,53 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** The longest one call to the workspace may take. */
+const RPC_TIMEOUT_MS = 15_000;
+
+class RpcAbandoned extends Error {}
+
+/**
+ * `work`, or a rejection once `ms` passed or `signal` aborted: a workspace
+ * call that never answers must not hold the turn past the approval's limit.
+ */
+function bounded<T>(
+  work: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (reason: string): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(new RpcAbandoned(reason));
+    };
+    const onAbort = (): void => stop("cancelled");
+    const timer = setTimeout(
+      () => stop(`no answer within ${Math.round(ms / 1000)} s`),
+      Math.max(1, ms),
+    );
+    if (signal?.aborted) return stop("cancelled");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+const CANCELLED: PermissionDecision = {
+  reply: "reject",
+  message: "The request was cancelled.",
+};
+
 function refuse(
   ask: PermissionAsk,
   reason: string,
@@ -103,6 +152,7 @@ function refuse(
 export class WorkspaceApprovals {
   private readonly timeoutMs: number;
   private readonly pollMs: number;
+  private readonly rpcTimeoutMs: number;
   private readonly log: (message: string) => void;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -112,6 +162,7 @@ export class WorkspaceApprovals {
   ) {
     this.timeoutMs = options.timeoutMs ?? APPROVAL_TIMEOUT_MS;
     this.pollMs = options.pollMs ?? POLL_MS;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS;
     this.log = options.log ?? (() => {});
     this.sleep = options.sleep ?? defaultSleep;
   }
@@ -130,12 +181,17 @@ export class WorkspaceApprovals {
         "The command was not run: nobody can approve commands for this session. Do not retry it; tell the user what you wanted to run.",
       );
     }
-    const agentId = (await host.getAgentRecordId?.().catch(() => null)) ?? null;
+    const { signal } = context;
+    const agentId = host.getAgentRecordId
+      ? await bounded(host.getAgentRecordId(), this.rpcTimeoutMs, signal).catch(
+          () => null,
+        )
+      : null;
+    if (signal?.aborted) return CANCELLED;
     let created: ApprovalRow | null = null;
     try {
-      const res = await query<{ requestCommandApproval?: ApprovalRow }>(
-        REQUEST_APPROVAL,
-        {
+      const res = await bounded(
+        query<{ requestCommandApproval?: ApprovalRow }>(REQUEST_APPROVAL, {
           input: {
             sessionId: context.sessionId,
             ...(agentId ? { agentId } : {}),
@@ -148,7 +204,9 @@ export class WorkspaceApprovals {
             timeoutMs: this.timeoutMs,
             metadata: { opencodeRequestId: ask.id, patterns: ask.patterns },
           },
-        },
+        }),
+        this.rpcTimeoutMs,
+        signal,
       );
       created = res.data?.requestCommandApproval ?? null;
       if (!created?.id) {
@@ -161,6 +219,7 @@ export class WorkspaceApprovals {
         `Approval request failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    if (signal?.aborted) return CANCELLED;
     if (!created?.id) {
       return refuse(
         ask,
@@ -183,18 +242,17 @@ export class WorkspaceApprovals {
       SETTLE_GRACE_MS;
     let row: ApprovalRow = created;
     while (row.status === "PENDING") {
-      if (signal?.aborted) {
-        return { reply: "reject", message: "The request was cancelled." };
-      }
+      if (signal?.aborted) return CANCELLED;
       if (Date.now() >= deadline) break;
       await this.sleep(this.pollMs, signal);
       if (signal?.aborted) continue;
       try {
-        const res = await query<{ commandApproval?: ApprovalRow | null }>(
-          READ_APPROVAL,
-          {
+        const res = await bounded(
+          query<{ commandApproval?: ApprovalRow | null }>(READ_APPROVAL, {
             id: created.id,
-          },
+          }),
+          Math.min(this.rpcTimeoutMs, deadline - Date.now()),
+          signal,
         );
         if (res.data?.commandApproval) row = res.data.commandApproval;
       } catch (err) {

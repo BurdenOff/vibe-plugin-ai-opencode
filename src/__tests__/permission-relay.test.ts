@@ -465,6 +465,77 @@ describe("WorkspaceApprovals", () => {
   });
 });
 
+describe("WorkspaceApprovals with a workspace that does not answer", () => {
+  const never = <T>() => new Promise<T>(() => {});
+
+  it("refuses when the approval request never answers", async () => {
+    const logs: string[] = [];
+    const approvals = new WorkspaceApprovals(
+      () => ({
+        isGatewayConfigured: () => true,
+        getAgentRecordId: () => never<string | null>(),
+        workspaceQuery: () => never(),
+      }),
+      { rpcTimeoutMs: 30, log: (m) => logs.push(m) },
+    );
+    const started = Date.now();
+    const decision = await approvals.decide(bashAsk, { sessionId: "s" });
+    expect(decision.reply).toBe("reject");
+    expect(decision.note).toContain("could not be asked");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(logs[0]).toContain("no answer within");
+  });
+
+  it("refuses at the approval's deadline when the reads never answer", async () => {
+    const hanging = new WorkspaceApprovals(
+      () => ({
+        isGatewayConfigured: () => true,
+        async workspaceQuery<T>(query: string) {
+          if (query.includes("requestCommandApproval")) {
+            return {
+              data: {
+                requestCommandApproval: {
+                  id: "ap1",
+                  status: "PENDING",
+                  // 50 ms left, including the service's settle grace.
+                  expiresAt: new Date(Date.now() - 9_950).toISOString(),
+                },
+              } as T,
+            };
+          }
+          return never();
+        },
+      }),
+      { sleep: noSleep, rpcTimeoutMs: 60_000 },
+    );
+    const started = Date.now();
+    const decision = await hanging.decide(bashAsk, { sessionId: "s" });
+    expect(decision.reply).toBe("reject");
+    expect(decision.note).toContain("nobody answered");
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("stops waiting for a hanging request when the reply is cancelled", async () => {
+    const controller = new AbortController();
+    const approvals = new WorkspaceApprovals(
+      () => ({
+        isGatewayConfigured: () => true,
+        workspaceQuery: () => never(),
+      }),
+      { rpcTimeoutMs: 60_000 },
+    );
+    setTimeout(() => controller.abort(), 20);
+    const decision = await approvals.decide(bashAsk, {
+      sessionId: "s",
+      signal: controller.signal,
+    });
+    expect(decision).toEqual({
+      reply: "reject",
+      message: "The request was cancelled.",
+    });
+  });
+});
+
 // ── The adapter with a fake OpenCode server ────────────────────────────
 
 const stops: Array<() => void> = [];
