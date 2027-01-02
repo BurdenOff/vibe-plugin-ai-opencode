@@ -18,6 +18,17 @@ import {
   TrimmedTextForwarder,
 } from "./event-stream.js";
 import {
+  PermissionRelay,
+  refusalNote,
+  withRefusalNotes,
+  type PermissionAsk,
+  type PermissionDecision,
+} from "./permission-relay.js";
+import {
+  WorkspaceApprovals,
+  type ApprovalRequestContext,
+} from "./workspace-approvals.js";
+import {
   catalogToModelInfos,
   describePromptFailure,
   FORWARDED_KEY_NAMES,
@@ -241,6 +252,28 @@ export interface PromptCallOptions {
    * "Request cancelled" (BOFF-36870).
    */
   signal?: AbortSignal;
+  /**
+   * The VibeControls AI session the turn belongs to: the session a command
+   * approval is filed for, so the AI page shows it there (BOFF-36881).
+   */
+  approvalSessionId?: string;
+}
+
+/** Decides one OpenCode permission request of a VibeControls session. */
+export type SessionPermissionDecider = (
+  ask: PermissionAsk,
+  context: ApprovalRequestContext,
+) => Promise<PermissionDecision>;
+
+export interface OpenCodeSdkAdapterOptions {
+  /**
+   * Decides OpenCode's permission requests. Without one every request is
+   * refused at once with a note in the reply (BOFF-36881).
+   */
+  decidePermission?: SessionPermissionDecider;
+  /** How long a turn may go without any event before it is stopped. */
+  inactivityLimitMs?: number;
+  log?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
 }
 
 interface ProviderAdapter {
@@ -342,6 +375,47 @@ const CLI_NPM_SPEC = OPENCODE_NPM_SPEC;
 const EVENT_STREAM_OPEN_TIMEOUT_MS = 5_000;
 /** How long the server may take to confirm that it stopped a run. */
 const REMOTE_ABORT_TIMEOUT_MS = 5_000;
+/** How long the server may take to take a permission answer. */
+const PERMISSION_REPLY_TIMEOUT_MS = 10_000;
+/**
+ * A turn from which OpenCode sends no event for this long (time spent
+ * waiting for the person's approval does not count) is stopped with a
+ * message, instead of waiting without an end (BOFF-36881). Generous, since a
+ * long shell command sends nothing while it runs.
+ */
+const TURN_INACTIVITY_LIMIT_MS = 10 * 60_000;
+const INACTIVITY_CHECK_MS = 5_000;
+
+/** The error of a turn that was stopped because OpenCode went silent. */
+function turnStalled(limitMs: number): Error {
+  const minutes = Math.max(1, Math.round(limitMs / 60_000));
+  return new Error(
+    `OpenCode sent nothing for ${minutes} minute${minutes === 1 ? "" : "s"}, so the reply was stopped. Send the prompt again; if this keeps happening, run \`vibe ai check\` to see whether OpenCode is ready.`,
+  );
+}
+
+/** Bun ends a request that receives nothing for this long. */
+const BUN_FETCH_IDLE_LIMIT_MS = 5 * 60_000;
+
+/** Whether `err` is the idle limit of a request ("The operation timed out."). */
+function isIdleTimeout(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "TimeoutError" || err.message === "The operation timed out.")
+  );
+}
+
+/** One event of the server's stream, or null for broken JSON. */
+function parseEvent(json: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(json);
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The error of a cancelled request, the same text the other providers use
@@ -496,7 +570,12 @@ export function buildPermissionEnv(
     };
   }
 
-  // acceptEdits (default): allow file edits, gate shell commands
+  // acceptEdits (default): allow file edits, ask before shell commands.
+  //
+  // OpenCode waits for an answer to every "ask" (BOFF-36881). The provider
+  // answers each one (see PermissionRelay): it asks the person through the
+  // workspace's command approvals and refuses the command when nobody can
+  // answer, so a turn never waits without an end.
   const v1Perm = {
     edit: "allow",
     write: "allow",
@@ -633,6 +712,14 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
    */
   private readonly resolveReadBaseUrl: () => Promise<string>;
 
+  /** Decides OpenCode's permission requests (BOFF-36881), see runTurn. */
+  private readonly permissionDecider: SessionPermissionDecider | undefined;
+  private readonly inactivityLimitMs: number;
+  private readonly logFn: (
+    level: "debug" | "info" | "warn" | "error",
+    message: string,
+  ) => void;
+
   /** Stops of OpenCode runs still on their way, by OpenCode session. */
   private readonly stopsInFlight = new Map<string, Promise<void>>();
 
@@ -640,10 +727,22 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
     resolveKeysSet?: () => Promise<ReadonlySet<string> | null>,
     resolveReadBaseUrl?: () => Promise<string>,
+    options: OpenCodeSdkAdapterOptions = {},
   ) {
     this.resolveBaseUrl = resolveBaseUrl;
     this.resolveKeysSet = resolveKeysSet;
     this.resolveReadBaseUrl = resolveReadBaseUrl ?? (() => resolveBaseUrl());
+    this.permissionDecider = options.decidePermission;
+    this.inactivityLimitMs =
+      options.inactivityLimitMs ?? TURN_INACTIVITY_LIMIT_MS;
+    this.logFn = options.log ?? (() => {});
+  }
+
+  private log(
+    level: "debug" | "info" | "warn" | "error",
+    message: string,
+  ): void {
+    this.logFn(level, message);
   }
 
   /**
@@ -743,6 +842,31 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     remoteSessionId?: string;
     metadata?: Record<string, unknown>;
   }> {
+    return this.runTurn(prompt, model, config, remoteSessionId, options, null);
+  }
+
+  /**
+   * One turn: the message request, with the server's event stream open for
+   * the live text (when `onChunk` is given, BOFF-36870) and for OpenCode's
+   * permission requests, which are answered while the turn runs
+   * (BOFF-36881). Cancel stops the turn and OpenCode's run; a turn from
+   * which OpenCode sends nothing for TURN_INACTIVITY_LIMIT_MS is stopped
+   * with a message instead of hanging.
+   */
+  private async runTurn(
+    prompt: string,
+    model: string,
+    config: AISessionConfig,
+    remoteSessionId: string | undefined,
+    options: PromptCallOptions,
+    onChunk: ((chunk: AIStreamChunk) => void) | null,
+  ): Promise<{
+    content: string;
+    inputTokens: number;
+    outputTokens: number;
+    remoteSessionId?: string;
+    metadata?: Record<string, unknown>;
+  }> {
     const sessionId = remoteSessionId;
     if (!sessionId) {
       throw new Error("Remote session ID is required for SDK mode");
@@ -757,34 +881,222 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     // run too, so the new prompt goes out after it.
     await this.stopsInFlight.get(sessionId);
     if (signal?.aborted) throw requestCancelled();
-    // A cancel must stop OpenCode's run as well, not only this request:
-    // OpenCode keeps writing a reply whose request was closed (BOFF-36870).
+
+    // Stops the message request: a cancel, or a turn that went silent.
+    const run = new AbortController();
+    let stalled = false;
     let stopping: Promise<void> | null = null;
-    const stopRemote = (): void => {
+    const stop = (): void => {
+      if (run.signal.aborted) return;
+      run.abort();
+      // OpenCode keeps writing a reply whose request was closed, so its run
+      // is stopped as well (BOFF-36870).
       stopping = this.abortRemoteSession(baseUrl, sessionId, directory);
     };
-    signal?.addEventListener("abort", stopRemote, { once: true });
+
+    const forwarder = onChunk
+      ? new TrimmedTextForwarder((piece) =>
+          onChunk({ type: "text", content: piece }),
+        )
+      : null;
+    let events: { close: () => void } | null = null;
+    const closeEvents = (): void => {
+      const open = events;
+      events = null;
+      open?.close();
+    };
+    // After a cancel no text is forwarded, also none already on its way.
+    const onCancel = (): void => {
+      closeEvents();
+      stop();
+    };
+    signal?.addEventListener("abort", onCancel, { once: true });
+
+    const turn = forwarder
+      ? new OpenCodeTurnText(sessionId, (piece) => {
+          if (events && !run.signal.aborted) forwarder.push(piece);
+        })
+      : null;
+    let lastActivity = Date.now();
+    const relay = new PermissionRelay(
+      sessionId,
+      (ask, settledElsewhere) =>
+        this.decidePermission(
+          ask,
+          config,
+          options,
+          AbortSignal.any([run.signal, settledElsewhere]),
+        ),
+      (ask, decision) =>
+        this.replyToPermission(baseUrl, directory, ask, decision),
+      () => {
+        lastActivity = Date.now();
+      },
+      (message) => this.log("warn", message),
+    );
+    let watchdog: ReturnType<typeof setInterval> | null = null;
+
+    let result: Awaited<ReturnType<OpenCodeSdkAdapter["postMessage"]>>;
     try {
-      const result = await this.postMessage(
+      events = await this.openEventStream(baseUrl, directory, (json) => {
+        turn?.handle(json);
+        const event = parseEvent(json);
+        if (event) relay.handle(event);
+      });
+      if (signal?.aborted) throw requestCancelled();
+      if (events) {
+        watchdog = setInterval(
+          () => {
+            if (relay.waiting) {
+              lastActivity = Date.now();
+              return;
+            }
+            if (Date.now() - lastActivity >= this.inactivityLimitMs) {
+              stalled = true;
+              stop();
+            }
+          },
+          Math.min(INACTIVITY_CHECK_MS, this.inactivityLimitMs),
+        );
+      }
+      result = await this.postMessage(
         baseUrl,
         sessionId,
         directory,
         prompt,
         model,
         effectiveMode,
-        signal,
+        run.signal,
+        // With the event stream open the turn has its own limit (above);
+        // without it Bun's idle limit (five minutes) stays.
+        events !== null,
       );
-      if (signal?.aborted) throw requestCancelled();
-      return result;
+      if (run.signal.aborted) throw requestCancelled();
+      // Answers still being sent belong to this turn.
+      await relay.settled();
+      // A cancel while they settled still wins over the finished reply.
+      if (run.signal.aborted) throw requestCancelled();
     } catch (err) {
-      if (!signal?.aborted) throw err;
-      // Report the cancel once OpenCode confirmed the stop (or gave up), so
-      // the next prompt does not find the old run still writing.
+      if (!run.signal.aborted && !signal?.aborted) {
+        if (!isIdleTimeout(err)) {
+          // A failed turn ends here: approvals still pending must not start
+          // a command after it, and OpenCode's run stops with it.
+          stop();
+          await stopping;
+          throw err;
+        }
+        // Without the event stream Bun's idle limit ended the request: stop
+        // OpenCode's run too and say what happened, not only "The operation
+        // timed out." (BOFF-36881).
+        stop();
+        await stopping;
+        throw turnStalled(BUN_FETCH_IDLE_LIMIT_MS);
+      }
+      // Report the stop once OpenCode confirmed it (or gave up), so the next
+      // prompt does not find the old run still writing.
       await stopping;
+      if (stalled && !signal?.aborted)
+        throw turnStalled(this.inactivityLimitMs);
       throw requestCancelled();
     } finally {
-      signal?.removeEventListener("abort", stopRemote);
+      if (watchdog) clearInterval(watchdog);
+      signal?.removeEventListener("abort", onCancel);
+      // Late events after the answer are not shown; the answer below is.
+      closeEvents();
     }
+
+    const messageId = result.metadata?.["messageId"];
+    const replyText = turn
+      ? turn.replyText(
+          typeof messageId === "string" ? messageId : undefined,
+          result.content,
+        )
+      : result.content;
+    // A command refused without the person's decision is named at the end
+    // of the reply, with what to do (BOFF-36881).
+    const content = withRefusalNotes(replyText, relay.refusalNotes);
+    if (forwarder && onChunk) {
+      // Sends what the reply has beyond the streamed text, so the pieces add
+      // up to the reply that is returned and saved.
+      forwarder.finish(content);
+      onChunk({ type: "done", content: "" });
+    }
+    return {
+      ...result,
+      content,
+      outputTokens:
+        content === result.content
+          ? result.outputTokens
+          : Math.max(result.outputTokens, Math.ceil(content.length / 4)),
+    };
+  }
+
+  /**
+   * The answer to one OpenCode permission request: the provider's decider
+   * (the person, through the workspace's approvals), else a refusal with a
+   * note, because an unanswered request would stop the turn for good.
+   */
+  private async decidePermission(
+    ask: PermissionAsk,
+    config: AISessionConfig,
+    options: PromptCallOptions,
+    signal: AbortSignal,
+  ): Promise<PermissionDecision> {
+    if (this.permissionDecider && options.approvalSessionId) {
+      return this.permissionDecider(ask, {
+        sessionId: options.approvalSessionId,
+        ...(config.workingDirectory
+          ? { workingDirectory: config.workingDirectory }
+          : {}),
+        signal,
+      });
+    }
+    return {
+      reply: "reject",
+      message:
+        "The command was not run: nobody can approve commands for this session. Do not retry it; tell the user what you wanted to run.",
+      note: refusalNote(ask, "nobody can approve commands for this session"),
+    };
+  }
+
+  /**
+   * Sends a decision to OpenCode: `POST /permission/{id}/reply` (1.x), the
+   * older `POST /session/{id}/permissions/{id}` when that route is missing,
+   * and the OpenCode 2 route for v2 requests.
+   */
+  private async replyToPermission(
+    baseUrl: string,
+    directory: string | undefined,
+    ask: PermissionAsk,
+    decision: PermissionDecision,
+  ): Promise<void> {
+    const post = (path: string, body: Record<string, unknown>) =>
+      fetch(withSessionDirectory(`${baseUrl}${path}`, directory), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(PERMISSION_REPLY_TIMEOUT_MS),
+      });
+    const id = encodeURIComponent(ask.id);
+    const session = encodeURIComponent(ask.sessionId);
+    if (ask.api === "v2") {
+      const res = await post(`/api/session/${session}/permission/${id}/reply`, {
+        reply: decision.reply,
+        ...(decision.message ? { message: decision.message } : {}),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return;
+    }
+    const res = await post(`/permission/${id}/reply`, {
+      reply: decision.reply,
+      ...(decision.message ? { message: decision.message } : {}),
+    });
+    if (res.ok) return;
+    if (res.status !== 404) throw new Error(`HTTP ${res.status}`);
+    const old = await post(`/session/${session}/permissions/${id}`, {
+      response: decision.reply,
+    });
+    if (!old.ok) throw new Error(`HTTP ${old.status}`);
   }
 
   /**
@@ -837,6 +1149,7 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     model: string,
     effectiveMode: PermissionMode,
     signal: AbortSignal | undefined,
+    noIdleTimeout = false,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -871,6 +1184,9 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
           ...permPayload,
         }),
         ...(signal ? { signal } : {}),
+        // Bun-specific: no idle limit while the turn watches the event
+        // stream itself; a person may take minutes to approve a command.
+        ...(noIdleTimeout ? { timeout: false } : {}),
       },
     );
 
@@ -936,74 +1252,18 @@ export class OpenCodeSdkAdapter implements ProviderAdapter {
     remoteSessionId?: string;
     metadata?: Record<string, unknown>;
   }> {
-    const { signal } = options;
-    if (signal?.aborted) throw requestCancelled();
     // The message endpoint answers only when the reply is complete, so the
     // text is read from the server's event stream while it runs
     // (BOFF-36870). Without the event stream the reply arrives in one piece,
     // as before.
-    const sessionId = remoteSessionId;
-    const directory = resolveSessionDirectory(config.workingDirectory);
-    const forwarder = new TrimmedTextForwarder((piece) =>
-      onChunk({ type: "text", content: piece }),
+    return this.runTurn(
+      prompt,
+      model,
+      config,
+      remoteSessionId,
+      options,
+      onChunk,
     );
-    let live: OpenCodeTurnText | null = null;
-    let events: { close: () => void } | null = null;
-    // After a cancel no text is forwarded, also none already on its way.
-    const closeEvents = (): void => {
-      const open = events;
-      events = null;
-      open?.close();
-    };
-    signal?.addEventListener("abort", closeEvents, { once: true });
-    let result: Awaited<ReturnType<OpenCodeSdkAdapter["sendPrompt"]>>;
-    try {
-      if (sessionId) {
-        const turn = new OpenCodeTurnText(sessionId, (piece) => {
-          if (events && !signal?.aborted) forwarder.push(piece);
-        });
-        events = await this.openEventStream(
-          await this.resolveBaseUrl(
-            normalizePermissionMode(config.permissionMode),
-          ),
-          directory,
-          (json) => turn.handle(json),
-        );
-        if (events) live = turn;
-        if (signal?.aborted) throw requestCancelled();
-      }
-      result = await this.sendPrompt(
-        prompt,
-        model,
-        config,
-        remoteSessionId,
-        options,
-      );
-    } finally {
-      // Late events after the answer are not shown; the answer below is.
-      signal?.removeEventListener("abort", closeEvents);
-      closeEvents();
-    }
-    if (signal?.aborted) throw requestCancelled();
-    const messageId = result.metadata?.["messageId"];
-    const content = live
-      ? live.replyText(
-          typeof messageId === "string" ? messageId : undefined,
-          result.content,
-        )
-      : result.content;
-    // Sends what the reply has beyond the streamed text, so the pieces add
-    // up to the reply that is returned and saved.
-    forwarder.finish(content);
-    onChunk({ type: "done", content: "" });
-    return {
-      ...result,
-      content,
-      outputTokens:
-        content === result.content
-          ? result.outputTokens
-          : Math.max(result.outputTokens, Math.ceil(content.length / 4)),
-    };
   }
 
   /**
@@ -1529,6 +1789,10 @@ class OpenCodeProvider implements AIAgentProvider {
   private hostServices: HostServices | null = null;
   private logger: BoundLogger | null = null;
   private adapter: ProviderAdapter | null = null;
+  /** The person's command approvals for OpenCode's requests (BOFF-36881). */
+  private readonly approvals = new WorkspaceApprovals(() => this.hostServices, {
+    log: (message) => this.log("warn", message),
+  });
   private readonly server: OpenCodeServerManager;
 
   constructor(
@@ -1894,7 +2158,7 @@ class OpenCodeProvider implements AIAgentProvider {
         model,
         session.config,
         remoteId,
-        { signal: controller.signal },
+        { signal: controller.signal, approvalSessionId: session.id },
       );
       const durationMs = Date.now() - startTime;
 
@@ -1985,7 +2249,7 @@ class OpenCodeProvider implements AIAgentProvider {
         session.config,
         onChunk ?? (() => {}),
         remoteId,
-        { signal: controller.signal },
+        { signal: controller.signal, approvalSessionId: session.id },
       );
       const durationMs = Date.now() - startTime;
 
@@ -2073,6 +2337,8 @@ class OpenCodeProvider implements AIAgentProvider {
         }
       }
 
+      // Commands allowed for the session end with it.
+      this.approvals.forgetSession(session.id);
       session.status = "terminated";
       session.updatedAt = new Date().toISOString();
       this.log("info", `Session terminated: ${sessionId}`);
@@ -2166,10 +2432,17 @@ class OpenCodeProvider implements AIAgentProvider {
     // responses. (A one-shot `opencode run` against a pipe intermittently drops
     // its answer, so we do not use it.) The provider's mode is retained for the
     // UI but does not change the transport here.
+    // OpenCode asks before shell commands in Accept edits; the person answers
+    // through the workspace's command approvals (BOFF-36881).
+    const approvals = this.approvals;
     this.adapter = new OpenCodeSdkAdapter(
       (permissionMode) => this.resolveServerBaseUrl(permissionMode),
       () => this.forwardedKeysSet(),
       () => this.resolveReadServerBaseUrl(),
+      {
+        decidePermission: (ask, context) => approvals.decide(ask, context),
+        log: (level, message) => this.log(level, message),
+      },
     );
     return this.adapter;
   }
@@ -2265,7 +2538,7 @@ class OpenCodeProvider implements AIAgentProvider {
     session.stats.modelBreakdown[model] = breakdown;
   }
 
-  private log(level: "info" | "error" | "debug", msg: string) {
+  private log(level: "info" | "warn" | "error" | "debug", msg: string) {
     this.logger?.[level](msg);
   }
 }
@@ -2449,7 +2722,9 @@ export const createPlugin = (ctx: ProfileContext): OpenCodeVibePlugin => {
     capabilities: {
       secrets: "read",
       subprocess: true,
-      gateway: false,
+      // Files command approvals for OpenCode's permission requests, so the
+      // person can answer them in the session (BOFF-36881).
+      gateway: true,
       telemetry: true,
     },
     name: PLUGIN_NAME,

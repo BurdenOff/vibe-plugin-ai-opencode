@@ -36,6 +36,39 @@ to the reply that is saved. When a reply has tool steps, the text OpenCode
 wrote before each tool call stays in the reply, separated by a blank line. If
 the event stream cannot be opened, the reply arrives in one piece.
 
+Cancel stops the reply at once: no more text is shown or saved, and the
+provider asks OpenCode to stop the run (`POST /session/{id}/abort`).
+
+## Permission modes
+
+The mode chosen for a session in the web app decides what OpenCode may do
+without asking:
+
+| Mode                   | File edits | Shell commands           |
+| ---------------------- | ---------- | ------------------------ |
+| Plan (read-only)       | refused    | refused                  |
+| Accept edits (default) | allowed    | only after your approval |
+| Full Auto              | allowed    | allowed                  |
+
+In Accept edits OpenCode asks before it runs a shell command (for example
+`git commit` or a test run). The provider answers every such question, so a
+reply never waits without an end:
+
+- When the agent is connected to a workspace, the question appears in the
+  session as an approval card with the command. Approve it once, approve it
+  for the rest of the session (exactly that command then runs again in this
+  session without asking; other commands are still asked for), or deny it
+  (with a reason, if you like).
+  OpenCode then runs the command or is told that it may not.
+- Without an answer within three minutes the command is refused.
+- When the agent cannot ask you (it is not connected to a workspace, or the
+  workspace does not take approvals for AI sessions yet), the command is
+  refused at once.
+
+A refused command does not end the reply: OpenCode is told why and goes on,
+and the reply ends with a note that names the command and what to do (run it
+yourself, or use Full Auto for sessions that should run commands).
+
 ## The OpenCode CLI
 
 The provider drives the OpenCode CLI (npm package `opencode-ai`; the npm

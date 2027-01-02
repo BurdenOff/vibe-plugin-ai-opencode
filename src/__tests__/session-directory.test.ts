@@ -161,6 +161,8 @@ describe("OpenCodeSdkAdapter sends the session folder on every call", () => {
 
     expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([
       "POST /session",
+      // The event stream carries OpenCode's permission requests (BOFF-36881).
+      "GET /event",
       "POST /session/ses_cwd/message",
       "DELETE /session/ses_cwd",
     ]);
@@ -173,7 +175,8 @@ describe("OpenCodeSdkAdapter sends the session folder on every call", () => {
     const config = { name: "t", agentType: "opencode", model: "a/b" };
     const id = await adapter.createRemoteSession(config);
     await adapter.sendPrompt("hi", config.model, config, id);
-    expect(seen).toHaveLength(2);
+    // Session, event stream, message.
+    expect(seen).toHaveLength(3);
     for (const call of seen) expect(call.directory).toBeNull();
   });
 
