@@ -56,7 +56,9 @@ reply never waits without an end:
 
 - When the agent is connected to a workspace, the question appears in the
   session as an approval card with the command. Approve it once, approve it
-  for the rest of the session, or deny it (with a reason, if you like).
+  for the rest of the session (exactly that command then runs again in this
+  session without asking; other commands are still asked for), or deny it
+  (with a reason, if you like).
   OpenCode then runs the command or is told that it may not.
 - Without an answer within three minutes the command is refused.
 - When the agent cannot ask you (it is not connected to a workspace, or the

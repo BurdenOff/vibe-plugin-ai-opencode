@@ -1777,6 +1777,10 @@ class OpenCodeProvider implements AIAgentProvider {
   private hostServices: HostServices | null = null;
   private logger: BoundLogger | null = null;
   private adapter: ProviderAdapter | null = null;
+  /** The person's command approvals for OpenCode's requests (BOFF-36881). */
+  private readonly approvals = new WorkspaceApprovals(() => this.hostServices, {
+    log: (message) => this.log("warn", message),
+  });
   private readonly server: OpenCodeServerManager;
 
   constructor(
@@ -2321,6 +2325,8 @@ class OpenCodeProvider implements AIAgentProvider {
         }
       }
 
+      // Commands allowed for the session end with it.
+      this.approvals.forgetSession(session.id);
       session.status = "terminated";
       session.updatedAt = new Date().toISOString();
       this.log("info", `Session terminated: ${sessionId}`);
@@ -2416,9 +2422,7 @@ class OpenCodeProvider implements AIAgentProvider {
     // UI but does not change the transport here.
     // OpenCode asks before shell commands in Accept edits; the person answers
     // through the workspace's command approvals (BOFF-36881).
-    const approvals = new WorkspaceApprovals(() => this.hostServices, {
-      log: (message) => this.log("warn", message),
-    });
+    const approvals = this.approvals;
     this.adapter = new OpenCodeSdkAdapter(
       (permissionMode) => this.resolveServerBaseUrl(permissionMode),
       () => this.forwardedKeysSet(),

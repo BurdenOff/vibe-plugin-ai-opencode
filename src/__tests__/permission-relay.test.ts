@@ -288,7 +288,56 @@ describe("WorkspaceApprovals", () => {
     expect(reads).toBe(2);
   });
 
-  it("maps an approval for the session to OpenCode's always", async () => {
+  it("keeps an approval for the session to the same command in the same session", async () => {
+    // OpenCode's own "always" allows a whole command family (`ls *`) for
+    // every session of the folder on the server, more than the card says.
+    const calls: Call[] = [];
+    const approvals = new WorkspaceApprovals(
+      () =>
+        host(
+          () => ({
+            data: {
+              requestCommandApproval: {
+                id: `ap${calls.length}`,
+                status: "APPROVED",
+                decisionScope: "SESSION",
+              },
+            },
+          }),
+          calls,
+        ),
+      { sleep: noSleep },
+    );
+    const filed = () =>
+      calls.filter((c) => c.query.includes("requestCommandApproval")).length;
+    expect(await approvals.decide(bashAsk, { sessionId: "s" })).toEqual({
+      reply: "once",
+    });
+    expect(filed()).toBe(1);
+    // The same command again in the same session: allowed without asking.
+    expect(
+      await approvals.decide({ ...bashAsk, id: "per_2" }, { sessionId: "s" }),
+    ).toEqual({ reply: "once" });
+    expect(filed()).toBe(1);
+    // Another command of the same family is asked for again.
+    const otherAsk: PermissionAsk = {
+      ...bashAsk,
+      id: "per_3",
+      patterns: ["ls -la /etc"],
+      command: "ls -la /etc",
+    };
+    await approvals.decide(otherAsk, { sessionId: "s" });
+    expect(filed()).toBe(2);
+    // Another session is asked for the same command.
+    await approvals.decide({ ...bashAsk, id: "per_4" }, { sessionId: "t" });
+    expect(filed()).toBe(3);
+    // A session that ended forgets what was allowed in it.
+    approvals.forgetSession("s");
+    await approvals.decide({ ...bashAsk, id: "per_5" }, { sessionId: "s" });
+    expect(filed()).toBe(4);
+  });
+
+  it("never answers OpenCode with always", async () => {
     const approvals = new WorkspaceApprovals(
       () =>
         host(() => ({
@@ -302,9 +351,8 @@ describe("WorkspaceApprovals", () => {
         })),
       { sleep: noSleep },
     );
-    expect(await approvals.decide(bashAsk, { sessionId: "s" })).toEqual({
-      reply: "always",
-    });
+    const decision = await approvals.decide(bashAsk, { sessionId: "s" });
+    expect(decision.reply).not.toBe("always");
   });
 
   it("asks the service for the decision with the request, for approvals settled at once", async () => {

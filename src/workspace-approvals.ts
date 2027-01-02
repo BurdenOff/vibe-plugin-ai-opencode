@@ -138,6 +138,9 @@ function bounded<T>(
   });
 }
 
+/** Marks an approval for the session; decide() answers it with "once". */
+const APPROVED_FOR_SESSION: PermissionDecision = { reply: "once" };
+
 const CANCELLED: PermissionDecision = {
   reply: "reject",
   message: "The request was cancelled.",
@@ -151,7 +154,23 @@ function refuse(
   return { reply: "reject", message: toModel, note: refusalNote(ask, reason) };
 }
 
+/**
+ * The key of a command the person allowed for a session: the kind of request
+ * and exactly what it is about, so an approval for the session covers the
+ * same command again and nothing else.
+ */
+function sessionApprovalKey(ask: PermissionAsk): string {
+  return JSON.stringify([ask.permission, describeAsk(ask), ask.patterns]);
+}
+
 export class WorkspaceApprovals {
+  /**
+   * Commands the person allowed for the rest of a session, by VibeControls
+   * session. OpenCode's own "always" is not used for this: it allows a whole
+   * command family (`rm *` for `rm -rf build`) for every session of the
+   * folder on the server, which is far more than the card promises.
+   */
+  private readonly allowedForSession = new Map<string, Set<string>>();
   private readonly timeoutMs: number;
   private readonly pollMs: number;
   private readonly rpcTimeoutMs: number;
@@ -174,6 +193,13 @@ export class WorkspaceApprovals {
     ask: PermissionAsk,
     context: ApprovalRequestContext,
   ): Promise<PermissionDecision> {
+    if (
+      this.allowedForSession
+        .get(context.sessionId)
+        ?.has(sessionApprovalKey(ask))
+    ) {
+      return { reply: "once" };
+    }
     const host = this.host();
     const query = host?.workspaceQuery?.bind(host);
     if (!host || !query || host.isGatewayConfigured?.() === false) {
@@ -229,7 +255,27 @@ export class WorkspaceApprovals {
         "The command was not run: it could not be put to the user for approval. Do not retry it; tell the user what you wanted to run.",
       );
     }
-    return this.waitForDecision(ask, created, query, context.signal);
+    const decision = await this.waitForDecision(
+      ask,
+      created,
+      query,
+      context.signal,
+    );
+    if (decision === APPROVED_FOR_SESSION) {
+      let allowed = this.allowedForSession.get(context.sessionId);
+      if (!allowed) {
+        allowed = new Set();
+        this.allowedForSession.set(context.sessionId, allowed);
+      }
+      allowed.add(sessionApprovalKey(ask));
+      return { reply: "once" };
+    }
+    return decision;
+  }
+
+  /** Forgets the commands allowed for a session that ended. */
+  forgetSession(sessionId: string): void {
+    this.allowedForSession.delete(sessionId);
   }
 
   private async waitForDecision(
@@ -266,7 +312,9 @@ export class WorkspaceApprovals {
     }
     switch (row.status) {
       case "APPROVED":
-        return { reply: row.decisionScope === "SESSION" ? "always" : "once" };
+        return row.decisionScope === "SESSION"
+          ? APPROVED_FOR_SESSION
+          : { reply: "once" };
       case "DENIED": {
         const reason = row.decisionReason?.trim();
         return {
